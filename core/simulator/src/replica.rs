@@ -416,6 +416,7 @@ pub fn new_shard(
             snapshot.snapshot().sequence_number,
             *checksum,
             snapshot.segments(),
+            snapshot.segment_counts(),
         );
         if let Some(table) = snapshot.snapshot().client_table.clone() {
             let restored = ClientTable::from_snapshot(table)

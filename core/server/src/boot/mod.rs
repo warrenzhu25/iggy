@@ -858,6 +858,10 @@ async fn shard_main(
             .snapshot
             .as_ref()
             .map_or_default(IggySnapshot::segments),
+        metadata
+            .snapshot
+            .as_ref()
+            .map_or_default(IggySnapshot::segment_counts),
     );
     // Keep the forced-checkpoint margin >= the configured prepare-queue
     // depth: ops already pipelined while a checkpoint runs append into that

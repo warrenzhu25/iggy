@@ -5511,12 +5511,18 @@ impl_fill_restore!(Streams, streams);
 
 impl FillSnapshot<MetadataCapture> for Streams {
     fn fill_snapshot(&self, capture: &mut MetadataCapture) -> Result<(), SnapshotError> {
-        // One read, so the root and the changes belong to the same commit.
-        let (root, changes) = self
-            .inner
-            .read(|inner| (inner.capture_root(), inner.changes(capture.floor)));
+        // One read, so the root, the changes and the count belong to the same
+        // commit.
+        let (root, changes, stream_count) = self.inner.read(|inner| {
+            (
+                inner.capture_root(),
+                inner.changes(capture.floor),
+                inner.items.len(),
+            )
+        });
         capture.streams = Some(root);
         capture.changes = changes;
+        capture.stream_count = stream_count;
         Ok(())
     }
 }

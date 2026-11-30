@@ -56,6 +56,11 @@ const REMOVED_RECORD_LEN: u64 = 0;
 /// A run joins a merge while its size is at most this many times the bytes
 /// that the merge collected from the newer runs.
 pub(crate) const MERGE_SIZE_RATIO: u64 = 2;
+/// A merge takes every listed file once the files hold more than this many
+/// index entries for each live stream. It bounds the listed entries at this
+/// many times the live streams, as of each merge. At 2, a rewrite of every
+/// file writes fewer entries than it removes.
+pub(crate) const FULL_MERGE_ENTRY_RATIO: usize = 2;
 
 /// One segment file, as a root lists it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +79,29 @@ impl SegmentRef {
     /// The name of the file, in the directory of the root that lists it.
     pub(crate) fn file_name(&self) -> String {
         segment_file_name(self.id)
+    }
+}
+
+/// What the segment files of a list hold. No root holds these counts. Each
+/// fold and each writer of the files counts them, and memory keeps them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentCounts {
+    /// The index entries of the files.
+    pub(crate) entries: usize,
+    /// The streams that the files fold to.
+    pub(crate) streams: usize,
+}
+
+impl SegmentCounts {
+    /// Whether the next merge takes every file of the list, whatever
+    /// [`first_merge_input`] gives: the entries exceed
+    /// [`FULL_MERGE_ENTRY_RATIO`] times the streams.
+    ///
+    /// Each entry above the streams is a record that a newer entry replaced,
+    /// or a removed entry. Only a merge from the oldest file drops them all,
+    /// and the size rule can stay above that file after a large delete.
+    pub(crate) const fn merge_takes_every_file(self) -> bool {
+        self.entries > self.streams.saturating_mul(FULL_MERGE_ENTRY_RATIO)
     }
 }
 
@@ -478,6 +506,8 @@ pub(crate) struct SegmentFold {
     /// removed it.
     held: AHashSet<usize>,
     streams: Vec<(usize, StreamSnapshot)>,
+    /// The index entries of the segments folded so far.
+    entries: usize,
 }
 
 impl SegmentFold {
@@ -491,7 +521,9 @@ impl SegmentFold {
     /// decode. An error leaves a part of the segment folded in, so drop the
     /// fold after one.
     pub(crate) fn add(&mut self, payload: &[u8]) -> Result<(), SnapshotError> {
-        for entry in segment_entries(payload)? {
+        let entries = segment_entries(payload)?;
+        self.entries += entries.len();
+        for entry in entries {
             if self.held.insert(entry.stream_id)
                 && let Some(stream) = entry.stream()?
             {
@@ -499,6 +531,14 @@ impl SegmentFold {
             }
         }
         Ok(())
+    }
+
+    /// What the segments folded so far hold.
+    pub(crate) const fn counts(&self) -> SegmentCounts {
+        SegmentCounts {
+            entries: self.entries,
+            streams: self.streams.len(),
+        }
     }
 
     /// The streams that the segments hold, ascending by id: the `items` of a
@@ -1293,6 +1333,35 @@ pub(crate) mod tests {
             }
             assert_eq!(first_merge_input(&segments), *first_input, "{case}");
         }
+    }
+
+    #[test]
+    fn given_entries_at_and_above_the_ratio_to_the_streams_when_asking_for_every_file_should_take_them_only_above_it()
+     {
+        const STREAMS: usize = 10;
+        let at_the_ratio = SegmentCounts {
+            entries: FULL_MERGE_ENTRY_RATIO * STREAMS,
+            streams: STREAMS,
+        };
+        let above_the_ratio = SegmentCounts {
+            entries: at_the_ratio.entries + 1,
+            ..at_the_ratio
+        };
+        let no_stream = SegmentCounts {
+            entries: 1,
+            streams: 0,
+        };
+
+        assert!(!at_the_ratio.merge_takes_every_file());
+        assert!(above_the_ratio.merge_takes_every_file());
+        assert!(
+            no_stream.merge_takes_every_file(),
+            "an entry of no stream is dead"
+        );
+        assert!(
+            !SegmentCounts::default().merge_takes_every_file(),
+            "no file holds no entry"
+        );
     }
 
     #[test]

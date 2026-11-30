@@ -542,6 +542,9 @@ pub struct MetadataCapture {
     /// The streams that the segment files of this checkpoint hold, ascending
     /// by id, with `None` for a stream that is gone.
     pub(crate) changes: Vec<(usize, Option<Arc<Stream>>)>,
+    /// The streams of the commit. The files of the floor and of `changes`
+    /// fold to that many.
+    pub(crate) stream_count: usize,
     /// The op and the root checksum of the checkpoint that the capture was
     /// taken against. Its writer refuses it once another checkpoint is the
     /// last one.
@@ -582,6 +585,7 @@ impl MetadataCapture {
             writer_release: SNAPSHOT_WRITER_RELEASE,
             floor,
             changes: Vec::new(),
+            stream_count: 0,
             reference: (0, 0),
             #[cfg(any(test, feature = "simulator"))]
             every_stream: None,
