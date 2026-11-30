@@ -31,7 +31,7 @@ use crate::stm::result::RevokedToken;
 #[cfg(test)]
 use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{
-    MergeCounts, SegmentCounts, SegmentEncoder, SegmentFold, SegmentMerge, SegmentRef,
+    MergeCounts, MergeInput, SegmentCounts, SegmentEncoder, SegmentFold, SegmentMerge, SegmentRef,
     first_merge_input, segment_file_name,
 };
 use crate::stm::shadow::ShadowTopicRequest;
@@ -134,7 +134,8 @@ static SNAPSHOT_IO: Mutex<()> = Mutex::new(());
 
 /// Snapshot bytes encoded and written between two yields to the runtime. Encoding
 /// one chunk holds the core for a few milliseconds, so the chunk size bounds each
-/// stall, not the catalog size.
+/// stall, not the catalog size. A merge of segment files takes steps of the same
+/// size, see [`merge_listed_segment`].
 const SNAPSHOT_CHUNK_BYTES: usize = 1 << 20;
 
 /// The record bytes at which a segment file of a checkpoint ends. A load holds
@@ -1020,6 +1021,33 @@ fn snapshot_trailer(checksum: u128) -> [u8; SNAPSHOT_TRAILER_LEN] {
 
 /// Verify the mandatory trailer before exposing the snapshot payload.
 fn split_trailer(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
+    let (payload, expected) = sealed_payload(data)?;
+    verify_sealed_checksum(expected, checkpoint_checksum(payload))?;
+    Ok((payload, expected))
+}
+
+/// As [`split_trailer`], with the payload hashed `chunk_bytes` at a time and a
+/// yield after each chunk.
+#[allow(clippy::future_not_send)]
+async fn split_trailer_in_steps(
+    data: &[u8],
+    io: SnapshotIo,
+    chunk_bytes: usize,
+) -> Result<(&[u8], u128), SnapshotError> {
+    let (payload, expected) = sealed_payload(data)?;
+    let mut hasher = XxHash3_64::new();
+    // `chunks` panics at a size of 0.
+    for chunk in payload.chunks(chunk_bytes.max(1)) {
+        hasher.write(chunk);
+        io.yield_between_chunks().await;
+    }
+    verify_sealed_checksum(expected, u128::from(hasher.finish()))?;
+    Ok((payload, expected))
+}
+
+/// The payload of `data` and the checksum that its trailer holds for it. The
+/// payload is not hashed.
+fn sealed_payload(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
     if data.len() < SNAPSHOT_TRAILER_LEN {
         return Err(SnapshotError::Truncated {
             size: data.len() as u64,
@@ -1035,11 +1063,16 @@ fn split_trailer(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
             .try_into()
             .expect("a sealed trailer holds 16 checksum bytes"),
     );
-    let actual = checkpoint_checksum(payload);
+    Ok((payload, expected))
+}
+
+/// Refuses a payload whose hash is `actual` unless its trailer holds that
+/// checksum, `expected`.
+const fn verify_sealed_checksum(expected: u128, actual: u128) -> Result<(), SnapshotError> {
     if actual != expected {
         return Err(SnapshotError::ChecksumMismatch { expected, actual });
     }
-    Ok((payload, expected))
+    Ok(())
 }
 
 /// The superblock's `checkpoint_checksum` over a snapshot's on-disk bytes: the same
@@ -1649,7 +1682,7 @@ impl<M> SnapshotCoordinator<M> {
                 .filter(|(listed_run, _)| *listed_run == listed.run)
                 .map(|(_, run)| run);
             let segment = self
-                .write_segment(continued, payload, &self.leftover_segments)
+                .write_segment(continued, payload.as_slice(), &self.leftover_segments)
                 .await?;
             run_before = Some((listed.run, segment.run));
             segments.push(segment);
@@ -1762,7 +1795,8 @@ impl<M> SnapshotCoordinator<M> {
     /// goes to its file as soon as it is complete. So memory holds one input,
     /// the open output, and the outputs that one input completed: one, rarely
     /// two. The reads keep to [`MERGE_BYTES_PER_SECOND`] on average, on the
-    /// clock of `bus`.
+    /// clock of `bus`. Each input is hashed and merged in steps with a yield
+    /// after each, see [`merge_listed_segment`].
     ///
     /// An input that left the list ends the merge without a log line: an
     /// install replaced the list. An input that is still listed and does not
@@ -1872,17 +1906,28 @@ impl<M> SnapshotCoordinator<M> {
         let mut read_bytes = 0;
         for input in inputs.iter().rev() {
             let path = root.with_file_name(input.file_name());
+            let listed = || self.checkpoint_segments.borrow().contains(input);
             let read = self.io.read(&path).await;
             // After the await and ahead of what it returned: a file that an
             // install removed must read as a change of the list, not as damage.
-            if !self.checkpoint_segments.borrow().contains(input) {
+            if !listed() {
                 return Ok(None);
             }
-            let completed = read
-                .map_err(SnapshotError::from)
-                .and_then(|file| merge.add(listed_segment_payload(&file, input)?))
-                .map_err(|error| MergeStop::Damaged { path, error })?;
-            self.write_merge_outputs(running, &mut outputs, completed)
+            let merged = match read {
+                Ok(file) => {
+                    merge_listed_segment(&mut merge, &file, input, self.io, SNAPSHOT_CHUNK_BYTES)
+                        .await
+                }
+                Err(error) => Err(SnapshotError::from(error)),
+            };
+            // The merge of the file yields, and an install can replace the list
+            // in a yield. A failure is damage only while the list holds the file.
+            match merged {
+                Ok(()) => {}
+                Err(_) if !listed() => return Ok(None),
+                Err(error) => return Err(MergeStop::Damaged { path, error }),
+            }
+            self.write_merge_outputs(running, &mut outputs, merge.take_completed())
                 .await
                 .map_err(MergeStop::Failed)?;
             read_bytes += input.len;
@@ -1891,11 +1936,17 @@ impl<M> SnapshotCoordinator<M> {
                 bus.sleep(wait).await;
             }
         }
-        let (last, counts) = merge.finish().map_err(MergeStop::Failed)?;
-        self.write_merge_outputs(running, &mut outputs, last)
+        loop {
+            let more = merge.end(SNAPSHOT_CHUNK_BYTES).map_err(MergeStop::Failed)?;
+            self.io.yield_between_chunks().await;
+            if !more {
+                break;
+            }
+        }
+        self.write_merge_outputs(running, &mut outputs, merge.take_completed())
             .await
             .map_err(MergeStop::Failed)?;
-        Ok(Some((outputs, counts)))
+        Ok(Some((outputs, merge.counts())))
     }
 
     /// Write each of `payloads` to a new segment file of the merge that
@@ -1947,6 +1998,39 @@ impl<M> SnapshotCoordinator<M> {
             .await
             .map_err(SnapshotError::Io)?;
         Ok(())
+    }
+}
+
+/// Merge `file`, the bytes of the segment file that `segment` lists, into
+/// `merge`, as the input before the ones merged so far. The outputs that the
+/// file completed wait in `merge`.
+///
+/// The payload is hashed, then merged, in steps of about `chunk_bytes` with a
+/// yield after each step. So a stall follows from the step and not from the
+/// size of the file. One record above `chunk_bytes` still goes out in one
+/// step, see [`SegmentMerge::add`].
+///
+/// # Errors
+/// What [`listed_segment_payload`] returns, checked in the same order, then
+/// what [`MergeInput::new`] and [`SegmentMerge::add`] return.
+#[allow(clippy::future_not_send)]
+async fn merge_listed_segment(
+    merge: &mut SegmentMerge,
+    file: &[u8],
+    segment: &SegmentRef,
+    io: SnapshotIo,
+    chunk_bytes: usize,
+) -> Result<(), SnapshotError> {
+    verify_segment_len(segment, file.len())?;
+    let (payload, checksum) = split_trailer_in_steps(file, io, chunk_bytes).await?;
+    verify_segment_checksum(segment, checksum)?;
+    let mut input = MergeInput::new(payload)?;
+    loop {
+        let more = merge.add(&mut input, chunk_bytes)?;
+        io.yield_between_chunks().await;
+        if !more {
+            return Ok(());
+        }
     }
 }
 
@@ -8450,6 +8534,11 @@ mod tests {
     use crate::stm::lifecycle::{
         CompleteLifecycleRequest, LifecycleCompletion, apply_with_lifecycle_completion,
     };
+    #[cfg(feature = "simulator")]
+    use crate::stm::segment::tests::{
+        DROPS_REMOVED, KEEPS_REMOVED, OPAQUE_FILE_BYTES_MAX, OPAQUE_STEP_BYTES, add_in_steps,
+        assert_opaque_outputs, end_in_steps, merged, opaque_inputs, removed_streams,
+    };
     use crate::stm::segment::tests::{
         create_stream, create_topic, delete_stream, encode_files, every_stream, one_record,
     };
@@ -11694,6 +11783,185 @@ mod tests {
         );
     }
 
+    /// Polls `future` to its end. Returns its output and its pending polls.
+    /// Synchronous I/O never suspends, so each of them is a yield.
+    #[cfg(feature = "simulator")]
+    #[allow(clippy::future_not_send)]
+    async fn counting_yields<F: Future>(future: F) -> (F::Output, usize) {
+        let mut future = std::pin::pin!(future);
+        let mut yields = 0;
+        loop {
+            match futures::poll!(&mut future) {
+                Poll::Ready(output) => return (output, yields),
+                Poll::Pending => yields += 1,
+            }
+        }
+    }
+
+    /// The bytes of the segment file of `payload`, and the entry that lists
+    /// the file under `id`.
+    #[cfg(feature = "simulator")]
+    fn sealed_segment(id: u64, payload: &[u8]) -> (Vec<u8>, SegmentRef) {
+        let checksum = checkpoint_checksum(payload);
+        let file = [payload, &snapshot_trailer(checksum)].concat();
+        let segment = SegmentRef {
+            id,
+            run: id,
+            len: file.len() as u64,
+            checksum,
+        };
+        (file, segment)
+    }
+
+    /// The payload of the file of `segment` in the directory of `root`.
+    #[cfg(feature = "simulator")]
+    fn listed_payload(root: &Path, segment: &SegmentRef) -> Vec<u8> {
+        let file = std::fs::read(root.with_file_name(segment.file_name())).unwrap();
+        listed_segment_payload(&file, segment).unwrap().to_vec()
+    }
+
+    /// A sleep number that no sleep has: [`ParkingBus`] counts from one.
+    #[cfg(feature = "simulator")]
+    const NO_SLEEP: usize = 0;
+
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_inputs_of_several_chunks_when_merging_should_write_the_same_outputs_and_yield_after_each_step()
+     {
+        let inputs = opaque_inputs();
+        for keeps_removed in [KEEPS_REMOVED, DROPS_REMOVED] {
+            let mut merge = SegmentMerge::new(OPAQUE_FILE_BYTES_MAX, keeps_removed);
+            // The same merge without a yield, for the steps of each input.
+            let mut stepped = SegmentMerge::new(OPAQUE_FILE_BYTES_MAX, keeps_removed);
+            let mut outputs = Vec::new();
+            let mut input_yields = Vec::new();
+            for (position, payload) in inputs.iter().enumerate().rev() {
+                let (file, segment) = sealed_segment(position as u64, payload);
+                let (merged, yields) = counting_yields(merge_listed_segment(
+                    &mut merge,
+                    &file,
+                    &segment,
+                    SnapshotIo::Synchronous,
+                    OPAQUE_STEP_BYTES,
+                ))
+                .await;
+                merged.unwrap();
+                outputs.extend(merge.take_completed());
+                let hashed_chunks = payload.len().div_ceil(OPAQUE_STEP_BYTES);
+                let steps = add_in_steps(&mut stepped, payload, OPAQUE_STEP_BYTES).unwrap();
+                input_yields.push((position, yields, hashed_chunks, steps));
+            }
+            end_in_steps(&mut merge, OPAQUE_STEP_BYTES);
+            outputs.extend(merge.take_completed());
+
+            assert_opaque_outputs(keeps_removed, &outputs, merge.counts());
+            for (position, yields, hashed_chunks, steps) in input_yields {
+                assert!(
+                    yields >= hashed_chunks + steps,
+                    "input {position}: {yields} yields for {hashed_chunks} chunks of the hash \
+                     and {steps} steps of the merge"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_a_file_of_removed_streams_when_merging_should_yield_inside_its_index() {
+        const REMOVED_STREAMS: usize = 1_000;
+        /// The steps of a merge that reads the index in one step and merges
+        /// its entries in a second one.
+        const STEPS_WITHOUT_A_CUT: usize = 2;
+        let payload = removed_streams(REMOVED_STREAMS);
+        let (file, segment) = sealed_segment(0, &payload);
+        let mut merge = SegmentMerge::new(SEGMENT_BYTES_MAX, KEEPS_REMOVED);
+
+        let (merged, yields) = counting_yields(merge_listed_segment(
+            &mut merge,
+            &file,
+            &segment,
+            SnapshotIo::Synchronous,
+            OPAQUE_STEP_BYTES,
+        ))
+        .await;
+
+        merged.unwrap();
+        end_in_steps(&mut merge, OPAQUE_STEP_BYTES);
+        assert_eq!(merge.take_completed(), std::slice::from_ref(&payload));
+        let hashed_chunks = payload.len().div_ceil(OPAQUE_STEP_BYTES);
+        let steps = add_in_steps(
+            &mut SegmentMerge::new(SEGMENT_BYTES_MAX, KEEPS_REMOVED),
+            &payload,
+            OPAQUE_STEP_BYTES,
+        )
+        .unwrap();
+        assert!(
+            steps > STEPS_WITHOUT_A_CUT,
+            "{steps} steps merged an index of {REMOVED_STREAMS} entries"
+        );
+        assert!(
+            yields >= hashed_chunks + steps,
+            "{yields} yields for {hashed_chunks} chunks of the hash and {steps} steps of the merge"
+        );
+    }
+
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_listed_files_when_merging_should_yield_inside_each_input_and_write_the_outputs_of_a_merge_in_one_step()
+     {
+        /// The yields of the merge of one input below a chunk: one chunk of
+        /// the hash, a step for its index and a step for its entries.
+        const INPUT_YIELDS: usize = 3;
+        /// The yield after the end of the open output.
+        const END_YIELDS: usize = 1;
+        let (directory, mut metadata) = catalog_replica();
+        let inputs = checkpoint_three_runs(&metadata).await;
+        metadata.coordinator.as_mut().unwrap().use_synchronous_io();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let payloads: Vec<Vec<u8>> = inputs
+            .iter()
+            .map(|input| listed_payload(&root, input))
+            .collect();
+        let (bus, _on_parked, _release) = ParkingBus::new(NO_SLEEP);
+
+        let ((), yields) = counting_yields(coordinator.merge_segments(&bus, MERGE_REPLICA)).await;
+
+        let outputs = waiting_outputs(coordinator);
+        let written: Vec<Vec<u8>> = outputs
+            .iter()
+            .map(|output| listed_payload(&root, output))
+            .collect();
+        let (expected, _) = merged(&payloads, 0, ONE_RECORD_A_FILE, DROPS_REMOVED);
+        assert_eq!(
+            written, expected,
+            "the files of a merge in steps must hold the outputs of a merge in one step"
+        );
+        // Each output is below a chunk, so its write yields once.
+        let write_yields = outputs.len();
+        let merge_yields = inputs.len() * INPUT_YIELDS + END_YIELDS;
+        assert!(
+            yields >= write_yields + merge_yields,
+            "{yields} yields: the writes of {write_yields} outputs give {write_yields}, and \
+             the merge of {} inputs must give {merge_yields} more",
+            inputs.len()
+        );
+
+        metadata.coordinator.as_mut().unwrap().io = SnapshotIo::Compio;
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        commit_stream(&metadata.mux_stm, THREE_RUNS_OP + 1, "after-the-merge");
+        checkpoint_at(&metadata, THREE_RUNS_OP + 1).await.unwrap();
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(listed.get(..outputs.len()), Some(&outputs[..]));
+        assert_counts_of_the_listed_files(coordinator);
+        assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(
+            state_bytes(&recovered.mux_stm),
+            state_bytes(&metadata.mux_stm)
+        );
+    }
+
     #[compio::test]
     async fn given_a_merge_that_ended_when_checkpointing_should_list_its_outputs_in_place_of_its_inputs()
      {
@@ -12253,6 +12521,46 @@ mod tests {
         let listed = coordinator.checkpoint_segments.borrow().clone();
         assert!(listed.iter().all(|file| !inputs.contains(file)));
         assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+    }
+
+    /// The hash of an input yields ahead of its end, so an install can
+    /// replace the list after the read of a damaged file and ahead of the
+    /// failure. The file is then damage of no list.
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_a_damaged_input_that_leaves_the_list_at_a_yield_of_its_merge_when_merging_should_record_no_damage()
+     {
+        let (_directory, mut metadata) = catalog_replica();
+        let inputs = checkpoint_three_runs(&metadata).await;
+        metadata.coordinator.as_mut().unwrap().use_synchronous_io();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let newest = inputs.last().unwrap();
+        break_listed_file(
+            &coordinator.snapshot_path(),
+            newest,
+            ListedFileFault::Damaged,
+        );
+        let errors = DAMAGED_MERGE_INPUTS.get();
+
+        let mut merge = Box::pin(coordinator.merge_segments(&NoopBus, MERGE_REPLICA));
+        // A synchronous read never suspends, so the first `Pending` is a
+        // yield inside the newest input, the first one that a merge reads.
+        assert!(
+            futures::poll!(&mut merge).is_pending(),
+            "the merge must yield inside its first input"
+        );
+        // As an install replaces the list.
+        coordinator.checkpoint_segments.borrow_mut().clear();
+        while futures::poll!(&mut merge).is_pending() {}
+
+        assert_eq!(
+            DAMAGED_MERGE_INPUTS.get(),
+            errors,
+            "an input that left the list is no damage"
+        );
+        assert!(!coordinator.listed_segment_unreadable.get());
+        assert!(coordinator.merge_result.borrow().is_none());
+        assert!(!coordinator.merge_running.get());
     }
 
     /// Runs a merge of `coordinator` that must end at a listed input that
@@ -13196,6 +13504,61 @@ mod tests {
     const FIRST_SEGMENT_ARTIFACT: usize = 2;
     const SEGMENT_PAYLOAD_COUNT_DIFFERS: &str =
         "a state transfer holds another count of segment payloads than its snapshot lists";
+
+    #[compio::test]
+    async fn given_a_received_segment_above_one_chunk_when_installing_should_write_the_file_and_the_checksum_of_the_source()
+     {
+        /// The bytes of the name of each stream.
+        const NAME_BYTES: usize = 200;
+        /// With names of [`NAME_BYTES`], enough streams that their records
+        /// exceed [`SNAPSHOT_CHUNK_BYTES`].
+        const STREAMS: u64 = 6_000;
+        let (_directory, source) = offering_replica();
+        let source_coordinator = source.coordinator.as_ref().unwrap();
+        let source_root = source_coordinator.snapshot_path();
+        for stream in 0..STREAMS {
+            commit_stream(
+                &source.mux_stm,
+                stream + 1,
+                &format!("{stream:0>NAME_BYTES$}"),
+            );
+        }
+        checkpoint_at(&source, STREAMS).await.unwrap();
+        let listed = source_coordinator.checkpoint_segments.borrow().clone();
+        assert!(
+            listed
+                .iter()
+                .any(|file| file.len > SNAPSHOT_CHUNK_BYTES as u64),
+            "no file of the source is above one chunk"
+        );
+        source
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(STREAMS, STREAMS);
+        let offer = source.state_transfer_offer().await.unwrap();
+        let receiver_directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(receiver_directory.path(), true).await;
+
+        install_offer(&receiver, &offer).await.unwrap();
+
+        let receiver_coordinator = receiver.coordinator.as_ref().unwrap();
+        let receiver_root = receiver_coordinator.snapshot_path();
+        let installed = receiver_coordinator.checkpoint_segments.borrow().clone();
+        let as_listed = |files: &[SegmentRef]| -> Vec<(u64, u128)> {
+            files.iter().map(|file| (file.len, file.checksum)).collect()
+        };
+        assert_eq!(as_listed(&installed), as_listed(&listed));
+        for (installed, listed) in installed.iter().zip(&listed) {
+            assert!(
+                std::fs::read(receiver_root.with_file_name(installed.file_name())).unwrap()
+                    == std::fs::read(source_root.with_file_name(listed.file_name())).unwrap(),
+                "the installed file {} holds other bytes than the file of the source",
+                installed.file_name()
+            );
+        }
+        assert_eq!(state_bytes(&receiver.mux_stm), state_bytes(&source.mux_stm));
+    }
 
     #[compio::test]
     async fn given_a_root_that_lists_segment_files_when_offering_should_ship_the_payload_of_each_file_in_list_order()
