@@ -335,10 +335,11 @@ Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, 
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
-| 0 | Metadata snapshot | MessagePack version 22, readers accept 22 |
+| 0 | Metadata snapshot | MessagePack version 22, readers accept 21 and 22 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
 | 3 | Consumer offsets and partition state | `ICO1` version 9, readers accept 8 and 9 |
+| 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
 The offset artifact also retains partition history, retry state and producer state. These internal readability windows do not provide migration from a 0.9 data directory. Use the [upgrade procedure](/docs/server/upgrading).

@@ -144,7 +144,8 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// the same metadata operations. Revision 7 raises the metadata snapshot to
 /// format 22, whose streams section can list segment files, and a state
 /// transfer ships each listed file as an artifact of kind 5. An earlier build
-/// reads no such snapshot and no such artifact.
+/// reads no such snapshot and no such artifact. Revision 7 still reads a
+/// format 21 snapshot.
 pub const REPLICA_WIRE_REVISION: u32 = 7;
 
 /// Oldest protocol version this build accepts at login.

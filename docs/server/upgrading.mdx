@@ -52,7 +52,9 @@ That build also changes what revokes a credential. A password change ends every 
 
 Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6 and 7. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. To move from revision 4 or 5 to revision 6, stop every node, keep its data directory and restart the cluster on the new build.
 
-Revision 7 lets a metadata checkpoint write only the changed streams to segment files, and it introduces the storage marker `IGGY-METADATA-SEGMENTS-1`. A node refuses a data directory with an older marker before it changes the directory. To move to revision 7, start every node with a fresh, empty data directory and upgrade all nodes together.
+Revision 7 lets a metadata checkpoint write only the changed streams to segment files, and it introduces the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4, 5 or 6 to revision 7, stop every node. Keep each data directory and start all nodes on the new build. This is not a rolling upgrade, because a revision 7 node does not admit a peer on an older revision. The restart is one way. Boot replaces the marker `IGGY-TIERED-SEGMENT-CHAIN-2`, and an older build then refuses the directory. If you want a way back, copy each data directory while its node is stopped, before the first start on the new build.
+
+A node still refuses a data directory with a marker older than `IGGY-TIERED-SEGMENT-CHAIN-2` before it changes the directory. To move from such a marker, export the data that you need as in [Preserve data before the upgrade](#preserve-data-before-the-upgrade). Then start every node with a fresh, empty data directory and upgrade all nodes together.
 
 ## Release compatibility
 

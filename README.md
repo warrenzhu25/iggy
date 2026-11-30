@@ -146,7 +146,8 @@ The server, SDKs and CLI are versioned independently. For example, server 0.9.0 
 
 We also publish edge releases (versions with an `-edge.N` suffix, and `apache/iggy:edge`) for the SDKs and the Docker images. They track the latest changes, but are not guaranteed to be stable and are not recommended for production use.
 
-This checkout uses client protocol 0.12.3, replica wire revision 7, metadata snapshot format 22 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrade all replicas together. Revision 7 changed the storage marker. For an upgrade from an older build, start every node with a fresh, empty data directory. When upgrading across the credential change introduced in revision 4, sign in again over HTTP. The server refuses access tokens issued before that change. See [Upgrade recovery](core/server/README.md#upgrade-recovery).
+This checkout uses client protocol 0.12.3, replica wire revision 7, metadata snapshot format 22 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrade all replicas together.
+Revision 7 changed the storage marker. A restart of all nodes from revision 4, 5 or 6 keeps each data directory marked `IGGY-TIERED-SEGMENT-CHAIN-2`, and an older build then refuses it. For an upgrade from an older marker, start every node with a fresh, empty data directory. When upgrading across the credential change introduced in revision 4, sign in again over HTTP. The server refuses access tokens issued before that change. See [Upgrade recovery](core/server/README.md#upgrade-recovery).
 
 ---
 
