@@ -30,6 +30,10 @@ use crate::stm::id_slab::{IdSlab, Iter};
 use std::ops::Deref;
 use std::sync::Arc;
 
+/// The op of a write that no commit makes. No commit has op 0, so only a seed
+/// or a test passes it.
+pub const WITHOUT_OP: u64 = 0;
+
 /// The stamp of a write that carries op 0. It is above every floor, so every
 /// checkpoint writes the key until a commit with a real op writes it again.
 const WRITTEN_WITHOUT_OP: u64 = u64::MAX;
@@ -110,7 +114,11 @@ impl<T> StampedSlab<T> {
         if key >= self.written_at.len() {
             self.written_at.resize(key + 1, 0);
         }
-        self.written_at[key] = if op == 0 { WRITTEN_WITHOUT_OP } else { op };
+        self.written_at[key] = if op == WITHOUT_OP {
+            WRITTEN_WITHOUT_OP
+        } else {
+            op
+        };
     }
 }
 
@@ -238,10 +246,10 @@ mod tests {
     #[test]
     fn given_a_key_written_with_op_zero_when_asking_after_any_floor_should_yield_it() {
         let mut slab = StampedSlab::new();
-        slab.insert(Arc::new("a"), 0);
-        assert!(slab.insert_at(2, Arc::new("c"), 0));
+        slab.insert(Arc::new("a"), WITHOUT_OP);
+        assert!(slab.insert_at(2, Arc::new("c"), WITHOUT_OP));
         slab.insert(Arc::new("b"), 3);
-        *slab.make_mut(1, 0).unwrap() = "b2";
+        *slab.make_mut(1, WITHOUT_OP).unwrap() = "b2";
 
         for floor in FLOORS {
             assert_eq!(
@@ -256,7 +264,7 @@ mod tests {
     fn given_a_key_written_with_op_zero_when_a_real_op_writes_it_again_should_take_that_op() {
         const REAL_OP: u64 = 5;
         let mut slab = StampedSlab::new();
-        slab.insert(Arc::new("a"), 0);
+        slab.insert(Arc::new("a"), WITHOUT_OP);
 
         *slab.make_mut(0, REAL_OP).unwrap() = "a2";
 
@@ -268,7 +276,7 @@ mod tests {
     fn given_a_key_removed_with_op_zero_when_asking_after_any_floor_should_yield_it_as_free() {
         let mut slab = StampedSlab::new();
         slab.insert(Arc::new("a"), 1);
-        slab.remove(0, 0);
+        slab.remove(0, WITHOUT_OP);
 
         for floor in FLOORS {
             assert_eq!(written(&slab, floor), [(0, None)], "floor {floor}");

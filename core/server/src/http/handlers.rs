@@ -2500,6 +2500,7 @@ mod tests {
         SendMessagesConfirmationResponse, SendMessagesResponse,
     };
     use iggy_common::{OptionInputMap, OptionInputValue, OptionKey, SendMessages};
+    use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{Stream, Topic};
     use serde_json::Value;
     use server_common::sharding::IggyNamespace;
@@ -2518,7 +2519,7 @@ mod tests {
             name: Arc::from("eu"),
             ..Topic::default()
         });
-        let stream_id = streams.items.insert(Arc::new(stream), 0);
+        let stream_id = streams.items.insert(Arc::new(stream), WITHOUT_OP);
         let lag = |stream_id, topic_id, partition_id, bytes| LongTermLag {
             namespace: IggyNamespace::new(stream_id, topic_id, partition_id),
             messages: 7,

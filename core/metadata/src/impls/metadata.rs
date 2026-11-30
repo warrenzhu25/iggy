@@ -31,8 +31,8 @@ use crate::stm::result::RevokedToken;
 #[cfg(test)]
 use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{
-    MergeCounts, MergeInput, SegmentCounts, SegmentEncoder, SegmentFold, SegmentMerge, SegmentRef,
-    first_merge_input, segment_file_name,
+    MergeCounts, MergeInput, SegmentCounts, SegmentEncoder, SegmentFold, SegmentMerge,
+    StreamSegmentRef, first_merge_input, segment_file_name,
 };
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::snapshot::{
@@ -431,7 +431,7 @@ pub struct IggySnapshot {
     /// The segment files that the root listed, oldest first, when
     /// [`Self::load`] or a state transfer install read the snapshot from
     /// them. Their streams are inline in `snapshot`.
-    segments: Vec<SegmentRef>,
+    segments: Vec<StreamSegmentRef>,
     /// What the files of `segments` hold, as the fold that read them counted
     /// it.
     segment_counts: SegmentCounts,
@@ -459,7 +459,7 @@ impl IggySnapshot {
     /// The segment files that the loaded root listed, oldest first. Empty
     /// for a snapshot that no load read from segment files.
     #[must_use]
-    pub const fn segments(&self) -> &[SegmentRef] {
+    pub const fn segments(&self) -> &[StreamSegmentRef] {
         self.segments.as_slice()
     }
 
@@ -585,7 +585,7 @@ impl IggySnapshot {
 /// What [`verify_listed_once`] and [`fold_segment`] return.
 fn fold_segments(
     root: &Path,
-    segments: &[SegmentRef],
+    segments: &[StreamSegmentRef],
 ) -> Result<(Vec<(usize, StreamSnapshot)>, SegmentCounts), SnapshotError> {
     verify_listed_once(segments)?;
     let mut fold = SegmentFold::default();
@@ -607,7 +607,7 @@ fn fold_segments(
 fn fold_segment(
     fold: &mut SegmentFold,
     path: &Path,
-    segment: &SegmentRef,
+    segment: &StreamSegmentRef,
 ) -> Result<(), SnapshotError> {
     let file = std::fs::read(path)?;
     fold.add(listed_segment_payload(&file, segment)?)
@@ -622,7 +622,7 @@ fn fold_segment(
 /// [`verify_segment_checksum`] and [`SegmentFold::add`] return.
 #[allow(clippy::future_not_send)]
 async fn fold_segment_payloads(
-    segments: &[SegmentRef],
+    segments: &[StreamSegmentRef],
     payloads: &[Vec<u8>],
     io: Option<SnapshotIo>,
 ) -> Result<(Vec<(usize, StreamSnapshot)>, SegmentCounts), SnapshotError> {
@@ -644,7 +644,7 @@ async fn fold_segment_payloads(
 ///
 /// # Errors
 /// [`SnapshotError::InvalidState`] for an id that is listed twice.
-fn verify_listed_once(segments: &[SegmentRef]) -> Result<(), SnapshotError> {
+fn verify_listed_once(segments: &[StreamSegmentRef]) -> Result<(), SnapshotError> {
     let mut listed = AHashSet::with_capacity(segments.len());
     if !segments.iter().all(|segment| listed.insert(segment.id)) {
         return Err(SnapshotError::InvalidState(
@@ -661,7 +661,7 @@ fn verify_listed_once(segments: &[SegmentRef]) -> Result<(), SnapshotError> {
 /// [`verify_segment_checksum`] return, checked in that order.
 fn listed_segment_payload<'a>(
     file: &'a [u8],
-    segment: &SegmentRef,
+    segment: &StreamSegmentRef,
 ) -> Result<&'a [u8], SnapshotError> {
     verify_segment_len(segment, file.len())?;
     let (payload, checksum) = split_trailer(file)?;
@@ -673,7 +673,7 @@ fn listed_segment_payload<'a>(
 ///
 /// # Errors
 /// [`SnapshotError::InvalidState`] for another length than the listed one.
-const fn verify_segment_len(segment: &SegmentRef, len: usize) -> Result<(), SnapshotError> {
+const fn verify_segment_len(segment: &StreamSegmentRef, len: usize) -> Result<(), SnapshotError> {
     if len as u64 != segment.len {
         return Err(SnapshotError::InvalidState(
             "a segment file is not as long as its root lists",
@@ -689,7 +689,7 @@ const fn verify_segment_len(segment: &SegmentRef, len: usize) -> Result<(), Snap
 /// [`SnapshotError::ChecksumMismatch`] for another checksum than the listed
 /// one.
 const fn verify_segment_checksum(
-    segment: &SegmentRef,
+    segment: &StreamSegmentRef,
     checksum: u128,
 ) -> Result<(), SnapshotError> {
     if checksum != segment.checksum {
@@ -1217,7 +1217,7 @@ pub struct SnapshotCoordinator<M> {
     /// Only [`Self::set_last_checkpoint`] writes it, with `checkpoint_segments`.
     last_checkpoint: Cell<(u64, u128)>,
     /// The segment files that the root of `last_checkpoint` lists, oldest first.
-    checkpoint_segments: RefCell<Vec<SegmentRef>>,
+    checkpoint_segments: RefCell<Vec<StreamSegmentRef>>,
     /// What the files of `checkpoint_segments` hold. No root holds it, so
     /// each writer of the list gives it. Only [`Self::set_last_checkpoint`]
     /// writes it, with the list.
@@ -1364,7 +1364,7 @@ impl<M> SnapshotCoordinator<M> {
         &self,
         checkpoint_op: u64,
         checkpoint_checksum: u128,
-        segments: Vec<SegmentRef>,
+        segments: Vec<StreamSegmentRef>,
         counts: SegmentCounts,
     ) {
         let mut listed = self.checkpoint_segments.borrow_mut();
@@ -1625,7 +1625,7 @@ impl<M> SnapshotCoordinator<M> {
     /// The result is void when its inputs are not adjacent and in order in
     /// `segments`, or when it dropped the removed entries and its inputs do
     /// not start the list, see [`Self::void_merge`].
-    fn adopt_merge(&self, segments: &mut Vec<SegmentRef>) -> Option<usize> {
+    fn adopt_merge(&self, segments: &mut Vec<StreamSegmentRef>) -> Option<usize> {
         {
             let waiting = self.merge_result.borrow();
             let result = waiting.as_ref()?;
@@ -1684,7 +1684,7 @@ impl<M> SnapshotCoordinator<M> {
         snapshot: &mut IggySnapshot,
         payloads: Vec<Vec<u8>>,
     ) -> Result<WrittenFile, SnapshotError> {
-        let mut segments: Vec<SegmentRef> = Vec::with_capacity(payloads.len());
+        let mut segments: Vec<StreamSegmentRef> = Vec::with_capacity(payloads.len());
         // The run of the file before, in the list that came and in `segments`.
         // The files of one run are adjacent in a list.
         let mut run_before: Option<(u64, u64)> = None;
@@ -1728,7 +1728,7 @@ impl<M> SnapshotCoordinator<M> {
         run: Option<u64>,
         payload: impl SnapshotPayload,
         ids: &RefCell<BTreeSet<u64>>,
-    ) -> Result<SegmentRef, SnapshotError> {
+    ) -> Result<StreamSegmentRef, SnapshotError> {
         let id = self.next_segment_id.get();
         let next = id
             .checked_add(1)
@@ -1740,7 +1740,7 @@ impl<M> SnapshotCoordinator<M> {
         // there because every root shares one temporary path. A segment has
         // its own id, so its own path.
         let file = write_snapshot_file(&path, payload, self.io, SNAPSHOT_CHUNK_BYTES).await?;
-        Ok(SegmentRef {
+        Ok(StreamSegmentRef {
             id,
             run: run.unwrap_or(id),
             len: file.len,
@@ -1765,7 +1765,7 @@ impl<M> SnapshotCoordinator<M> {
         &self,
         checkpoint_op: u64,
         payload: impl SnapshotPayload + 'static,
-        segments: Vec<SegmentRef>,
+        segments: Vec<StreamSegmentRef>,
         counts: SegmentCounts,
     ) -> Result<WrittenFile, SnapshotError> {
         let path = self.snapshot_path();
@@ -1907,11 +1907,11 @@ impl<M> SnapshotCoordinator<M> {
     async fn merge_inputs(
         &self,
         running: &RunningMerge<'_, M>,
-        inputs: &[SegmentRef],
+        inputs: &[StreamSegmentRef],
         keeps_removed: bool,
         bus: &impl MessageBus,
         started: Instant,
-    ) -> Result<Option<(Vec<SegmentRef>, MergeCounts)>, MergeStop> {
+    ) -> Result<Option<(Vec<StreamSegmentRef>, MergeCounts)>, MergeStop> {
         let root = self.snapshot_path();
         let mut merge = SegmentMerge::new(self.segment_bytes_max.get(), keeps_removed);
         let mut outputs = Vec::new();
@@ -1971,11 +1971,11 @@ impl<M> SnapshotCoordinator<M> {
     async fn write_merge_outputs(
         &self,
         running: &RunningMerge<'_, M>,
-        outputs: &mut Vec<SegmentRef>,
+        outputs: &mut Vec<StreamSegmentRef>,
         payloads: impl IntoIterator<Item = Vec<u8>>,
     ) -> Result<(), SnapshotError> {
         for payload in payloads {
-            let run = outputs.first().map(|first: &SegmentRef| first.run);
+            let run = outputs.first().map(|first: &StreamSegmentRef| first.run);
             let output = self
                 .write_segment(run, payload.as_slice(), &running.outputs)
                 .await?;
@@ -2029,7 +2029,7 @@ impl<M> SnapshotCoordinator<M> {
 async fn merge_listed_segment(
     merge: &mut SegmentMerge,
     file: &[u8],
-    segment: &SegmentRef,
+    segment: &StreamSegmentRef,
     io: SnapshotIo,
     chunk_bytes: usize,
 ) -> Result<(), SnapshotError> {
@@ -2098,10 +2098,10 @@ impl<M> Drop for RunningMerge<'_, M> {
 #[derive(Debug)]
 struct MergeResult {
     /// The files that it read, as the list held them, oldest first.
-    inputs: Vec<SegmentRef>,
+    inputs: Vec<StreamSegmentRef>,
     /// The files that it wrote, in the order they came, as one run. Empty
     /// when no entry was left.
-    outputs: Vec<SegmentRef>,
+    outputs: Vec<StreamSegmentRef>,
     /// Whether the outputs hold the removed entries. Without them, they fold
     /// as the inputs do only with no file under them.
     keeps_removed: bool,
@@ -4308,7 +4308,7 @@ where
         coordinator: &SnapshotCoordinator<M>,
         replica_id: u8,
         root_path: &Path,
-        segments: &[SegmentRef],
+        segments: &[StreamSegmentRef],
         generation: u64,
     ) -> Result<Vec<(consensus::StateArtifact, Rc<Vec<u8>>)>, StateTransferUnavailable> {
         let io = coordinator.io;
@@ -9742,7 +9742,7 @@ mod tests {
         directory: tempfile::TempDir,
         inline: IggySnapshot,
         /// What the root lists, oldest first.
-        segments: Vec<SegmentRef>,
+        segments: Vec<StreamSegmentRef>,
         /// The payload of each listed file.
         payloads: Vec<Vec<u8>>,
         /// The checksum of the bytes of the root.
@@ -9814,7 +9814,7 @@ mod tests {
         fn write_segment_file(&mut self, run: u64, payload: Vec<u8>) {
             let checksum = checkpoint_checksum(&payload);
             let file = [payload.as_slice(), &snapshot_trailer(checksum)].concat();
-            let segment = SegmentRef {
+            let segment = StreamSegmentRef {
                 id: self.next_segment_id(),
                 run,
                 len: file.len() as u64,
@@ -9839,7 +9839,7 @@ mod tests {
 
         /// Replaces the root with one that lists `segments` in place of its
         /// streams, and returns the checksum of its bytes.
-        async fn write_root(&self, segments: Vec<SegmentRef>) -> u128 {
+        async fn write_root(&self, segments: Vec<StreamSegmentRef>) -> u128 {
             IggySnapshot::write_durably(&self.root_path(), self.root_bytes(segments))
                 .await
                 .unwrap()
@@ -9848,7 +9848,7 @@ mod tests {
 
         /// The bytes of the root that lists `segments` in place of its
         /// streams.
-        fn root_bytes(&self, segments: Vec<SegmentRef>) -> Vec<u8> {
+        fn root_bytes(&self, segments: Vec<StreamSegmentRef>) -> Vec<u8> {
             let mut root = self.inline.clone();
             let streams = root.snapshot.streams.as_mut().unwrap();
             streams.items.clear();
@@ -10031,8 +10031,8 @@ mod tests {
     }
 
     /// The names of the files that `segments` lists.
-    fn listed_file_names(segments: &[SegmentRef]) -> BTreeSet<String> {
-        segments.iter().map(SegmentRef::file_name).collect()
+    fn listed_file_names(segments: &[StreamSegmentRef]) -> BTreeSet<String> {
+        segments.iter().map(StreamSegmentRef::file_name).collect()
     }
 
     /// Writes the checkpoint of `metadata` at `op`, as the durable part of a
@@ -10076,7 +10076,7 @@ mod tests {
 
     /// A snapshot at [`SEGMENTED_CHECKPOINT_OP`] whose root listed `segments`,
     /// as a load returns it. No file is read, so its counts are zero.
-    fn snapshot_listing(segments: &[SegmentRef]) -> IggySnapshot {
+    fn snapshot_listing(segments: &[StreamSegmentRef]) -> IggySnapshot {
         IggySnapshot {
             segments: segments.to_vec(),
             ..IggySnapshot::new(SEGMENTED_CHECKPOINT_OP)
@@ -10384,7 +10384,7 @@ mod tests {
         let checkpoint = SegmentedCheckpoint::write().await;
         let first = checkpoint.segments[0];
         let mut listed = checkpoint.segments.clone();
-        listed.push(SegmentRef {
+        listed.push(StreamSegmentRef {
             len: first.len + 1,
             ..first
         });
@@ -10487,7 +10487,7 @@ mod tests {
             kept.keys().collect::<Vec<_>>()
         );
         assert!(left == kept, "the boot changed a file that it kept");
-        let listed = checkpoint.segments.iter().map(SegmentRef::file_name);
+        let listed = checkpoint.segments.iter().map(StreamSegmentRef::file_name);
         for name in
             listed.chain(["journal.wal", crate::impls::SNAPSHOT_FILE_NAME].map(str::to_owned))
         {
@@ -10570,7 +10570,7 @@ mod tests {
             let segment_files: Vec<String> = checkpoint
                 .segments
                 .iter()
-                .map(SegmentRef::file_name)
+                .map(StreamSegmentRef::file_name)
                 .chain(checkpoint.write_unlisted_files())
                 .collect();
             let before = checkpoint.files();
@@ -10658,7 +10658,7 @@ mod tests {
     fn given_a_new_root_when_recording_it_should_move_the_segments_it_drops_to_the_leftover_list() {
         let coordinator =
             SnapshotCoordinator::<TestMux>::new(PathBuf::new(), MetadataCapture::create);
-        let [first, second, third] = [1, 2, 3].map(|id| SegmentRef {
+        let [first, second, third] = [1, 2, 3].map(|id| StreamSegmentRef {
             id,
             run: id,
             len: 0,
@@ -11097,7 +11097,7 @@ mod tests {
     /// The entries of the files of `segments`, in list order: each stream id,
     /// with whether its file holds a record of it. Fails for a file that is
     /// not what its root lists.
-    fn listed_entries(root: &Path, segments: &[SegmentRef]) -> Vec<(usize, bool)> {
+    fn listed_entries(root: &Path, segments: &[StreamSegmentRef]) -> Vec<(usize, bool)> {
         segments
             .iter()
             .flat_map(|segment| {
@@ -11120,7 +11120,7 @@ mod tests {
     /// Fails unless each file of `segments` holds `before` its bytes.
     fn assert_segment_files_unchanged(
         root: &Path,
-        segments: &[SegmentRef],
+        segments: &[StreamSegmentRef],
         before: &BTreeMap<String, Vec<u8>>,
     ) {
         let files = directory_files(root.parent().unwrap());
@@ -11295,7 +11295,7 @@ mod tests {
     /// loads to `state`.
     fn assert_checkpoint_moved_the_catalog_to_segment_files(
         root: &Path,
-        segments: &[SegmentRef],
+        segments: &[StreamSegmentRef],
         state: &TestMux,
     ) {
         assert_eq!(
@@ -11884,7 +11884,7 @@ mod tests {
     #[allow(clippy::future_not_send)]
     async fn checkpoint_three_runs<C, J, S>(
         metadata: &IggyMetadata<C, J, S, TestMux>,
-    ) -> Vec<SegmentRef> {
+    ) -> Vec<StreamSegmentRef> {
         let coordinator = metadata.coordinator.as_ref().unwrap();
         coordinator.set_segment_bytes_max(ONE_RECORD_A_FILE);
         let mux = &metadata.mux_stm;
@@ -11918,7 +11918,7 @@ mod tests {
     }
 
     /// The outputs of the merge result that waits in `coordinator`.
-    fn waiting_outputs(coordinator: &SnapshotCoordinator<TestMux>) -> Vec<SegmentRef> {
+    fn waiting_outputs(coordinator: &SnapshotCoordinator<TestMux>) -> Vec<StreamSegmentRef> {
         coordinator
             .merge_result
             .borrow()
@@ -11930,7 +11930,7 @@ mod tests {
 
     /// The segment files in the directory of `root` that `listed` does not
     /// list.
-    fn unlisted_segment_files(root: &Path, listed: &[SegmentRef]) -> BTreeSet<String> {
+    fn unlisted_segment_files(root: &Path, listed: &[StreamSegmentRef]) -> BTreeSet<String> {
         segment_file_names(root)
             .difference(&listed_file_names(listed))
             .cloned()
@@ -12073,10 +12073,10 @@ mod tests {
     /// The bytes of the segment file of `payload`, and the entry that lists
     /// the file under `id`.
     #[cfg(feature = "simulator")]
-    fn sealed_segment(id: u64, payload: &[u8]) -> (Vec<u8>, SegmentRef) {
+    fn sealed_segment(id: u64, payload: &[u8]) -> (Vec<u8>, StreamSegmentRef) {
         let checksum = checkpoint_checksum(payload);
         let file = [payload, &snapshot_trailer(checksum)].concat();
-        let segment = SegmentRef {
+        let segment = StreamSegmentRef {
             id,
             run: id,
             len: file.len() as u64,
@@ -12087,7 +12087,7 @@ mod tests {
 
     /// The payload of the file of `segment` in the directory of `root`.
     #[cfg(feature = "simulator")]
-    fn listed_payload(root: &Path, segment: &SegmentRef) -> Vec<u8> {
+    fn listed_payload(root: &Path, segment: &StreamSegmentRef) -> Vec<u8> {
         let file = std::fs::read(root.with_file_name(segment.file_name())).unwrap();
         listed_segment_payload(&file, segment).unwrap().to_vec()
     }
@@ -12749,7 +12749,7 @@ mod tests {
     const ONLY_FILE_OF_ITS_STREAM: usize = 2;
 
     /// Applies `fault` to the file of `segment` in the directory of `root`.
-    fn break_listed_file(root: &Path, segment: &SegmentRef, fault: ListedFileFault) {
+    fn break_listed_file(root: &Path, segment: &StreamSegmentRef, fault: ListedFileFault) {
         let path = root.with_file_name(segment.file_name());
         match fault {
             ListedFileFault::Damaged => {
@@ -12851,7 +12851,7 @@ mod tests {
     /// Fails unless the root at `root` loads to the state of `mux`, and its
     /// directory holds the segment files of `listed` and no other.
     #[track_caller]
-    fn assert_root_loads_the_state(root: &Path, mux: &TestMux, listed: &[SegmentRef]) {
+    fn assert_root_loads_the_state(root: &Path, mux: &TestMux, listed: &[StreamSegmentRef]) {
         let loaded = IggySnapshot::load(root);
         assert!(
             loaded.is_ok(),
@@ -13172,7 +13172,7 @@ mod tests {
     }
 
     /// The size of each run of `listed`, oldest first.
-    fn run_bytes(listed: &[SegmentRef]) -> Vec<u64> {
+    fn run_bytes(listed: &[StreamSegmentRef]) -> Vec<u64> {
         listed
             .chunk_by(|older, newer| older.run == newer.run)
             .map(|run| run.iter().map(|segment| segment.len).sum())
@@ -13221,7 +13221,7 @@ mod tests {
         );
         coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
         if let Some(result) = coordinator.merge_result.borrow().as_ref() {
-            let bytes = |files: &[SegmentRef]| files.iter().map(|file| file.len).sum::<u64>();
+            let bytes = |files: &[StreamSegmentRef]| files.iter().map(|file| file.len).sum::<u64>();
             assert!(bytes(&result.outputs) <= bytes(&result.inputs), "op {op}");
         }
     }
@@ -13274,7 +13274,7 @@ mod tests {
         metadata: &IggyMetadata<C, J, S, TestMux>,
         streams: u32,
         removed: u32,
-    ) -> (u64, Vec<SegmentRef>) {
+    ) -> (u64, Vec<StreamSegmentRef>) {
         let mux = &metadata.mux_stm;
         let mut op = 0;
         for stream in 0..streams {
@@ -13303,7 +13303,7 @@ mod tests {
     }
 
     /// The inputs of the merge result that waits in `coordinator`.
-    fn waiting_inputs(coordinator: &SnapshotCoordinator<TestMux>) -> Option<Vec<SegmentRef>> {
+    fn waiting_inputs(coordinator: &SnapshotCoordinator<TestMux>) -> Option<Vec<StreamSegmentRef>> {
         coordinator
             .merge_result
             .borrow()
@@ -13568,7 +13568,7 @@ mod tests {
     async fn fill_backup_to_the_margin_after_a_merge(
         md: &JobMetadata,
         jobs: &JobHandles,
-    ) -> (u64, Vec<SegmentRef>) {
+    ) -> (u64, Vec<StreamSegmentRef>) {
         const MERGED_OP: u64 = 2 * JOB_TRIGGER_OP;
         const COMMITTED_OP: u64 = MERGED_OP + COMMITS_AFTER_THE_MERGE;
         let consensus = md.consensus.as_ref().unwrap();
@@ -13934,7 +13934,7 @@ mod tests {
     /// ids and the id of the next segment file.
     fn checkpoint_reference(
         coordinator: &SnapshotCoordinator<TestMux>,
-    ) -> ((u64, u128), Vec<SegmentRef>, BTreeSet<u64>, u64) {
+    ) -> ((u64, u128), Vec<StreamSegmentRef>, BTreeSet<u64>, u64) {
         (
             coordinator.last_checkpoint(),
             coordinator.checkpoint_segments.borrow().clone(),
@@ -13993,7 +13993,7 @@ mod tests {
         let receiver_coordinator = receiver.coordinator.as_ref().unwrap();
         let receiver_root = receiver_coordinator.snapshot_path();
         let installed = receiver_coordinator.checkpoint_segments.borrow().clone();
-        let as_listed = |files: &[SegmentRef]| -> Vec<(u64, u128)> {
+        let as_listed = |files: &[StreamSegmentRef]| -> Vec<(u64, u128)> {
             files.iter().map(|file| (file.len, file.checksum)).collect()
         };
         assert_eq!(as_listed(&installed), as_listed(&listed));
@@ -14135,9 +14135,9 @@ mod tests {
             "a root lists more segment files than a state transfer can ship";
         let checkpoint = SegmentedCheckpoint::without_root();
         let source = segmented_source(&checkpoint);
-        let listed = |count: usize| -> Vec<SegmentRef> {
+        let listed = |count: usize| -> Vec<StreamSegmentRef> {
             (0..count as u64)
-                .map(|id| SegmentRef {
+                .map(|id| StreamSegmentRef {
                     id,
                     run: 0,
                     len: 0,
@@ -14189,10 +14189,10 @@ mod tests {
         source: &ConsensusMetadata,
         payload_lens: &[u64],
     ) -> Result<Rc<StateTransferOffer>, StateTransferUnavailable> {
-        let listed: Vec<SegmentRef> = payload_lens
+        let listed: Vec<StreamSegmentRef> = payload_lens
             .iter()
             .zip(0..)
-            .map(|(payload_len, id)| SegmentRef {
+            .map(|(payload_len, id)| StreamSegmentRef {
                 id,
                 run: 0,
                 len: payload_len + SNAPSHOT_TRAILER_LEN as u64,
@@ -14929,7 +14929,7 @@ mod tests {
             MetadataCapture::create,
         );
         // The record keeps the ids only, so no file backs this list.
-        let listed = LISTED_IDS.map(|id| SegmentRef {
+        let listed = LISTED_IDS.map(|id| StreamSegmentRef {
             id,
             run: id,
             len: 0,
@@ -14970,7 +14970,7 @@ mod tests {
         for (segment, id) in [(first, FAILED_ID + 1), (second, FAILED_ID + 2)] {
             assert_eq!(
                 segment,
-                SegmentRef {
+                StreamSegmentRef {
                     id,
                     run: first.id,
                     len: file.len() as u64,

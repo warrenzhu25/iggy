@@ -65,7 +65,7 @@ pub(crate) const FULL_MERGE_ENTRY_RATIO: usize = 2;
 
 /// One segment file, as a root lists it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SegmentRef {
+pub struct StreamSegmentRef {
     pub id: u64,
     /// The id of the first file of the write that produced this file. The
     /// files of one checkpoint or of one merge share it.
@@ -76,7 +76,7 @@ pub struct SegmentRef {
     pub checksum: u128,
 }
 
-impl SegmentRef {
+impl StreamSegmentRef {
     /// The name of the file, in the directory of the root that lists it.
     pub(crate) fn file_name(&self) -> String {
         segment_file_name(self.id)
@@ -119,7 +119,7 @@ pub(crate) fn segment_file_name(id: u64) -> String {
 /// stops a merge is more than twice the size of the runs merged. The run sizes
 /// stay geometric, and the list holds O(log n) runs. A run is copied again
 /// only after newer runs of at least half its size arrived.
-pub(crate) fn first_merge_input(segments: &[SegmentRef]) -> Option<usize> {
+pub(crate) fn first_merge_input(segments: &[StreamSegmentRef]) -> Option<usize> {
     let mut runs = segments
         .chunk_by(|older, newer| older.run == newer.run)
         .rev();
@@ -139,7 +139,7 @@ pub(crate) fn first_merge_input(segments: &[SegmentRef]) -> Option<usize> {
 }
 
 /// The size of `run`. The lengths come from a root, so the sum saturates.
-fn run_bytes(run: &[SegmentRef]) -> u64 {
+fn run_bytes(run: &[StreamSegmentRef]) -> u64 {
     run.iter()
         .map(|segment| segment.len)
         .fold(0, u64::saturating_add)
@@ -1207,7 +1207,7 @@ pub(crate) mod tests {
     #[test]
     fn given_a_segment_id_when_naming_its_file_should_write_every_hex_digit_in_lower_case() {
         let file_name = |id| {
-            SegmentRef {
+            StreamSegmentRef {
                 id,
                 run: 0,
                 len: 0,
@@ -1636,7 +1636,7 @@ pub(crate) mod tests {
                 let run = segments.len() as u64;
                 for &len in *files {
                     let id = segments.len() as u64;
-                    segments.push(SegmentRef {
+                    segments.push(StreamSegmentRef {
                         id,
                         run,
                         len,

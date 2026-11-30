@@ -21,7 +21,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::change_log::{ChangeLogEncoder, ChangeLogSnapshot, RingSnapshot};
-use crate::stm::segment::SegmentRef;
+use crate::stm::segment::StreamSegmentRef;
 use crate::stm::stream::{Stream, StreamsCapture, StreamsEncoder, StreamsSnapshot};
 use crate::stm::user::{UsersEncoder, UsersSnapshot};
 
@@ -454,7 +454,7 @@ impl MetadataSnapshot {
     /// [`Self::encode`].
     pub(crate) fn encode_root(
         &mut self,
-        segments: &[SegmentRef],
+        segments: &[StreamSegmentRef],
     ) -> Result<Vec<u8>, SnapshotError> {
         let Some(streams) = &mut self.streams else {
             return Err(SnapshotError::InvalidState(
@@ -614,7 +614,10 @@ impl MetadataCapture {
     /// # Errors
     /// [`SnapshotError::InvalidState`] for a list with no streams section to
     /// hold it.
-    pub(crate) fn list_segments(&mut self, segments: Vec<SegmentRef>) -> Result<(), SnapshotError> {
+    pub(crate) fn list_segments(
+        &mut self,
+        segments: Vec<StreamSegmentRef>,
+    ) -> Result<(), SnapshotError> {
         match &mut self.streams {
             Some(streams) => streams.segments = segments,
             None if segments.is_empty() => {}
@@ -1090,7 +1093,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::stm::consumer_group::ConsumerGroupSnapshot;
     use crate::stm::lifecycle::LifecycleIntent;
-    use crate::stm::segment::SegmentRef;
+    use crate::stm::segment::StreamSegmentRef;
     use crate::stm::shadow::RetiredOrigin;
     use crate::stm::stream::{
         PartitionSnapshot, StatsSnapshot, StreamSnapshot, StreamsSnapshot, TopicSnapshot,
@@ -1101,7 +1104,7 @@ pub(crate) mod tests {
     };
     use std::collections::BTreeMap;
 
-    const LISTED_SEGMENT: SegmentRef = SegmentRef {
+    const LISTED_SEGMENT: StreamSegmentRef = StreamSegmentRef {
         id: 4,
         run: 3,
         len: 64,
@@ -1418,7 +1421,7 @@ pub(crate) mod tests {
         assert_eq!(
             rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
             SEGMENT_REF_FIELD_COUNT,
-            "SegmentRef's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
+            "StreamSegmentRef's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
         );
 
         let user = crate::stm::user::UserSnapshot {
@@ -1777,7 +1780,7 @@ pub(crate) mod tests {
     /// A streams section with `items` and `segments`.
     fn streams_section(
         items: Vec<(usize, StreamSnapshot)>,
-        segments: Vec<SegmentRef>,
+        segments: Vec<StreamSegmentRef>,
     ) -> StreamsSnapshot {
         StreamsSnapshot {
             items,

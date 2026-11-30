@@ -33,7 +33,7 @@ use crate::stm::result::{
     DeletePartitionsResult, DeleteStreamResult, DeleteTopicResult, DeletedResource,
     ShadowTopicResult, TruncatePartitionResult, UpdateStreamResult, UpdateTopicResult,
 };
-use crate::stm::segment::SegmentRef;
+use crate::stm::segment::StreamSegmentRef;
 use crate::stm::shadow::{
     RetiredOrigin, ShadowRetention, ShadowStream, ShadowTopic, ShadowTopicRequest,
     is_shadow_stream_name,
@@ -4778,7 +4778,7 @@ pub struct StreamsSnapshot {
     /// `#[serde(default)]` because a format 21 section ends ahead of this
     /// list. Its streams are in `items`, which is what an empty list says.
     #[serde(default)]
-    pub segments: Vec<SegmentRef>,
+    pub segments: Vec<StreamSegmentRef>,
 }
 
 #[cfg(any(test, feature = "simulator"))]
@@ -4814,7 +4814,7 @@ pub struct StreamsCapture {
     namespace_revision: u64,
     lifecycle_intents: BTreeMap<u64, LifecycleIntent>,
     retired_origins: BTreeMap<String, RetiredOrigin>,
-    pub(crate) segments: Vec<SegmentRef>,
+    pub(crate) segments: Vec<StreamSegmentRef>,
 }
 
 impl StreamsInner {
@@ -4903,7 +4903,7 @@ pub(crate) struct StreamsEncoder {
     /// writes them whole.
     retired_origins: BTreeMap<String, RetiredOrigin>,
     /// One entry for each segment file, so the last step writes them whole.
-    segments: Vec<SegmentRef>,
+    segments: Vec<StreamSegmentRef>,
     headers_written: bool,
 }
 
@@ -5573,6 +5573,7 @@ pub(crate) mod tests {
     };
     use crate::stm::segment::{first_merge_input, segment_entries};
     use crate::stm::snapshot::MetadataSnapshot;
+    use crate::stm::stamped_slab::WITHOUT_OP;
     use iggy_binary_protocol::WireName;
     use iggy_binary_protocol::codec::WireDecode;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
@@ -6239,7 +6240,7 @@ pub(crate) mod tests {
         create_stream(&mut inner, "stream");
         inner
             .items
-            .make_mut(0, 0)
+            .make_mut(0, WITHOUT_OP)
             .unwrap()
             .options
             .insert(marker_key.clone(), marker("encryption_key_wrapped"));
@@ -7964,7 +7965,7 @@ pub(crate) mod tests {
         create_topic_with_partitions(&mut inner, 1);
         assert!(!Streams::from(inner.clone()).has_topic_with_store_data());
 
-        let topic = &mut inner.items.make_mut(0, 0).unwrap().topics[0];
+        let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
         topic.resolved.runtime.places_batches = true;
 
         assert!(!inner.items[0].topics[0].resolved.tiered_storage);
@@ -8855,7 +8856,7 @@ pub(crate) mod tests {
                 .collect(),
         };
         let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
-        let topic = &mut inner.items.make_mut(0, 0).unwrap().topics[0];
+        let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
         let incarnation = topic.partitions[0].created_revision;
         let owner = |client_id, incarnation| ConsumerGroupAssignment {
             incarnation,
@@ -9881,7 +9882,7 @@ pub(crate) mod tests {
     /// its files would restore as an empty catalog.
     #[test]
     fn given_a_section_that_lists_segment_files_when_restoring_a_snapshot_should_refuse() {
-        const LISTED: SegmentRef = SegmentRef {
+        const LISTED: StreamSegmentRef = StreamSegmentRef {
             id: 0,
             run: 0,
             len: 0,
@@ -10919,7 +10920,7 @@ pub(crate) mod tests {
     fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_write_the_snapshot_bytes()
      {
         let mut inner = populated_catalog();
-        let stream = inner.items.make_mut(0, 0).unwrap();
+        let stream = inner.items.make_mut(0, WITHOUT_OP).unwrap();
         stream.shadow = Some(ShadowStream {
             origin: "eu".to_owned(),
             cluster_uid: u128::MAX - 1,
@@ -10965,13 +10966,13 @@ pub(crate) mod tests {
         const SEQUENCE_NUMBER: u64 = 7;
         const CREATED_AT: u64 = 1_700_000_000_000_000;
         let listed = [
-            SegmentRef {
+            StreamSegmentRef {
                 id: 3,
                 run: 3,
                 len: 1 << 40,
                 checksum: u128::MAX,
             },
-            SegmentRef {
+            StreamSegmentRef {
                 id: u64::MAX,
                 run: 9,
                 len: 28,
@@ -11909,9 +11910,9 @@ pub(crate) mod tests {
                 }
             }
 
-            let segments: Vec<SegmentRef> = compacted
+            let segments: Vec<StreamSegmentRef> = compacted
                 .iter()
-                .map(|(run, payload)| SegmentRef {
+                .map(|(run, payload)| StreamSegmentRef {
                     id: 0,
                     run: *run,
                     len: payload.len() as u64,

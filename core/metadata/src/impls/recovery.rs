@@ -22,7 +22,8 @@ use crate::change_log::{
 use crate::impls::metadata::{IggySnapshot, Revocation, temporary_path};
 use crate::stm::authz::{GatedApply, reject_stale_session};
 use crate::stm::segment::{
-    SEGMENT_FILE_PREFIX, SEGMENT_ID_HEX_DIGITS, SEGMENT_ID_RADIX, SegmentRef, segment_file_name,
+    SEGMENT_FILE_PREFIX, SEGMENT_ID_HEX_DIGITS, SEGMENT_ID_RADIX, StreamSegmentRef,
+    segment_file_name,
 };
 use crate::stm::snapshot::{MetadataSnapshot, RestoreSnapshot, Snapshot, SnapshotError};
 use crate::stm::{ApplyContext, StateMachine};
@@ -998,13 +999,13 @@ fn verify_checkpoint_pairing(
 /// removed before the directory is persisted.
 pub fn remove_unlisted_segment_files(
     metadata_dir: &Path,
-    listed: &[SegmentRef],
+    listed: &[StreamSegmentRef],
 ) -> std::io::Result<()> {
     // A process that stopped between the rename of a root and the directory
     // sync left a root that a power loss can still revert. The removal trusts
     // the root that was loaded, so that root must be durable first.
     std::fs::File::open(metadata_dir)?.sync_all()?;
-    let listed: AHashSet<String> = listed.iter().map(SegmentRef::file_name).collect();
+    let listed: AHashSet<String> = listed.iter().map(StreamSegmentRef::file_name).collect();
     for entry in std::fs::read_dir(metadata_dir)? {
         let name = entry?.file_name();
         let Some(name) = name.to_str() else {

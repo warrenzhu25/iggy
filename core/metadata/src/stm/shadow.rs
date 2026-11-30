@@ -1124,6 +1124,7 @@ mod tests {
     };
     use crate::stm::segment::tests::{encode_files, every_stream, folded, snapshot_items};
     use crate::stm::snapshot::Snapshotable;
+    use crate::stm::stamped_slab::WITHOUT_OP;
     use crate::stm::stream::tests::{running_and_reported_durability, store_replicated_durability};
     use crate::stm::stream::{Streams, TruncatePartitionRequest};
     use iggy_binary_protocol::WireOptions;
@@ -1874,7 +1875,7 @@ mod tests {
             .push(RETIRED_CLUSTER);
         let removed = inner.items.iter().map(|(id, _)| id).collect::<Vec<_>>();
         for id in removed {
-            inner.items.make_mut(id, 0).unwrap().shadow = None;
+            inner.items.make_mut(id, WITHOUT_OP).unwrap().shadow = None;
         }
 
         assert_eq!(

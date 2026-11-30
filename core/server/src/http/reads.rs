@@ -678,6 +678,7 @@ pub(in crate::http) mod tests {
     use metadata::impls::metadata::StreamsFrontend;
     use metadata::stm::StateHandler;
     use metadata::stm::authz::GatedApply;
+    use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::StreamsInner;
     use metadata::stm::user::ROOT_USER_CREATED_AT_MICROS;
     use metadata::stm::user::{
@@ -1785,7 +1786,7 @@ pub(in crate::http) mod tests {
             ..Default::default()
         };
         let topic_id = stream.topics.insert(topic);
-        let stream_id = inner.items.insert(Arc::new(stream), 0);
+        let stream_id = inner.items.insert(Arc::new(stream), WITHOUT_OP);
         let original = super::TopicDurability {
             stream_id,
             topic_id,
@@ -1798,7 +1799,7 @@ pub(in crate::http) mod tests {
         );
         inner
             .items
-            .make_mut(stream_id, 0)
+            .make_mut(stream_id, WITHOUT_OP)
             .unwrap()
             .topics
             .get_mut(topic_id)
@@ -1810,7 +1811,7 @@ pub(in crate::http) mod tests {
         );
         inner
             .items
-            .make_mut(stream_id, 0)
+            .make_mut(stream_id, WITHOUT_OP)
             .unwrap()
             .topics
             .get_mut(topic_id)
@@ -1821,7 +1822,7 @@ pub(in crate::http) mod tests {
             original.confirmed_policy_in(&inner),
             iggy_common::Durability::Replicated
         );
-        inner.items.remove(stream_id, 0);
+        inner.items.remove(stream_id, WITHOUT_OP);
         assert_eq!(
             original.confirmed_policy_in(&inner),
             iggy_common::Durability::Replicated

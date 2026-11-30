@@ -56,8 +56,9 @@ use metadata::impls::METADATA_DIR;
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend, checkpoint_checksum};
 use metadata::stm::StateMachine;
 use metadata::stm::consumer_group::{ConsumerGroup, ConsumerGroupMember, JoinConsumerGroupRequest};
-use metadata::stm::segment::SegmentRef;
+use metadata::stm::segment::StreamSegmentRef;
 use metadata::stm::snapshot::{FillSnapshot, MetadataSnapshot};
+use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::{Partition, Stream, StreamsInner, Topic};
 use metadata::stm::user::{
     ChangePasswordRequest, ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS, Users,
@@ -247,7 +248,7 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
             topic.consumer_groups.insert(group_id, Box::new(group));
         }
         stream.topics.insert(topic);
-        inner.items.insert(Arc::new(stream), 0);
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
         inner.recompute_consumer_group_metadata();
         let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
         let (owner, _owner_sender) = owner_with_metadata(&bus, config, namespace, metadata);
@@ -706,7 +707,7 @@ async fn given_backup_when_polled_on_primary_should_name_the_primary_unless_tran
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream), 0);
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
     let (owner, _inbox) = owner_with_metadata(&bus, config, namespace, metadata);
     owner.shards_table.insert(
@@ -840,7 +841,7 @@ async fn given_a_pending_view_write_when_read_on_primary_should_serve_only_after
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream), 0);
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let users = Users::default();
     users.ensure_root_user("iggy", "password-hash");
     let metadata = PollTestMetadata::new((users, (inner.into(), ())));
@@ -1119,7 +1120,7 @@ impl BoundPoll {
                 .insert(BOUND_GROUP, Box::new(self.group.clone()));
             stream.topics.insert(topic);
             let mut inner = StreamsInner::default();
-            inner.items.insert(Arc::new(stream), 0);
+            inner.items.insert(Arc::new(stream), WITHOUT_OP);
             let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
             let (owner, inbox) =
                 owner_with_metadata(&self.bus, self.config.clone(), self.namespace, metadata);
@@ -1227,7 +1228,7 @@ async fn given_deleted_history_when_metadata_still_lists_the_partition_should_re
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream), 0);
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
     let (owner, _owner_sender) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
     owner.shards_table.insert(
@@ -1456,7 +1457,7 @@ async fn given_queued_offset_write_when_parent_or_history_changes_should_fence_a
         }
         topic.consumer_groups.insert(GROUP, Box::new(group));
         stream.topics.insert(topic);
-        inner.items.insert(Arc::new(stream), 0);
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
         inner.recompute_consumer_group_metadata();
         let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
         let (owner, _sender) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
@@ -3033,7 +3034,7 @@ async fn given_a_manifest_with_stream_segments_when_its_last_chunk_arrives_shoul
     snapshot.streams.as_mut().unwrap().segments = PEER_SEGMENT_IDS
         .iter()
         .zip(&payloads)
-        .map(|(&id, payload)| SegmentRef {
+        .map(|(&id, payload)| StreamSegmentRef {
             id,
             run: id,
             len: (payload.len() + SNAPSHOT_TRAILER_LEN) as u64,
