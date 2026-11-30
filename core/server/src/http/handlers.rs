@@ -2518,7 +2518,7 @@ mod tests {
             name: Arc::from("eu"),
             ..Topic::default()
         });
-        let stream_id = streams.items.insert(Arc::new(stream));
+        let stream_id = streams.items.insert(Arc::new(stream), 0);
         let lag = |stream_id, topic_id, partition_id, bytes| LongTermLag {
             namespace: IggyNamespace::new(stream_id, topic_id, partition_id),
             messages: 7,

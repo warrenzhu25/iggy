@@ -141,8 +141,11 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// every segment of the stored front as its chain record alone, even while
 /// its `.log` is still on the sender's disk. An earlier build cannot decode
 /// the new kind, and it reaches other verdicts and stores other options for
-/// the same metadata operations.
-pub const REPLICA_WIRE_REVISION: u32 = 6;
+/// the same metadata operations. Revision 7 raises the metadata snapshot to
+/// format 22, whose streams section can list segment files, and a state
+/// transfer ships each listed file as an artifact of kind 5. An earlier build
+/// reads no such snapshot and no such artifact.
+pub const REPLICA_WIRE_REVISION: u32 = 7;
 
 /// Oldest protocol version this build accepts at login.
 ///

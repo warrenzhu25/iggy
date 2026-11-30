@@ -1785,7 +1785,7 @@ pub(in crate::http) mod tests {
             ..Default::default()
         };
         let topic_id = stream.topics.insert(topic);
-        let stream_id = inner.items.insert(Arc::new(stream));
+        let stream_id = inner.items.insert(Arc::new(stream), 0);
         let original = super::TopicDurability {
             stream_id,
             topic_id,
@@ -1798,7 +1798,7 @@ pub(in crate::http) mod tests {
         );
         inner
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, 0)
             .unwrap()
             .topics
             .get_mut(topic_id)
@@ -1810,7 +1810,7 @@ pub(in crate::http) mod tests {
         );
         inner
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, 0)
             .unwrap()
             .topics
             .get_mut(topic_id)
@@ -1821,7 +1821,7 @@ pub(in crate::http) mod tests {
             original.confirmed_policy_in(&inner),
             iggy_common::Durability::Replicated
         );
-        inner.items.remove(stream_id);
+        inner.items.remove(stream_id, 0);
         assert_eq!(
             original.confirmed_policy_in(&inner),
             iggy_common::Durability::Replicated

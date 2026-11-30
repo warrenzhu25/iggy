@@ -21,8 +21,10 @@ use crate::change_log::{
 };
 use crate::impls::metadata::{IggySnapshot, Revocation};
 use crate::stm::authz::{GatedApply, reject_stale_session};
+use crate::stm::segment::{SEGMENT_FILE_PREFIX, SegmentRef};
 use crate::stm::snapshot::{MetadataSnapshot, RestoreSnapshot, Snapshot, SnapshotError};
 use crate::stm::{ApplyContext, StateMachine};
+use ahash::AHashSet;
 use consensus::{
     ClientTable, ClientTableDecodeError, CommitReply, HistoryRecovery, VsrState, VsrStateError,
     build_reply_message, build_reply_message_with,
@@ -316,7 +318,8 @@ pub struct RecoveredMetadata<M> {
     pub recovered_state: Option<VsrState>,
     /// `(snapshot_op, snapshot_checksum)` of the verified on-disk snapshot, `(0, 0)`
     /// when none. Seeds the coordinator's last-checkpoint pairing so the first
-    /// post-boot view-change superblock write records the real pairing.
+    /// post-boot view-change superblock write records the real pairing. The seed
+    /// takes the segment list from [`IggySnapshot::segments`] of `snapshot`.
     pub snapshot_checkpoint: (u64, u128),
     pub mux_stm: M,
     /// Change log restored from the checkpoint and advanced by the replayed
@@ -402,6 +405,9 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
 ///    state machine, rebuilding the client table alongside (registers mint
 ///    epochs, replies re-cache) exactly as the commit paths did live
 /// 5. Return the assembled `RecoveredMetadata`
+///
+/// After the pairing check, each segment file that the snapshot does not list
+/// is removed, see `remove_unlisted_segment_files`.
 ///
 /// Only the owning shard (shard 0) should call this. Peer shards receive
 /// a `ReadHandleFactory` bundle from shard 0 and skip WAL access entirely.
@@ -557,6 +563,17 @@ where
         snapshot_checksum,
         &metadata_dir,
     )?;
+    // After the checks above: a boot that one of them refuses keeps every file.
+    remove_unlisted_segment_files(
+        &metadata_dir,
+        snapshot.as_ref().map_or_default(IggySnapshot::segments),
+    )
+    .map_err(|source| {
+        std::io::Error::new(
+            source.kind(),
+            format!("segment files in {}: {source}", metadata_dir.display()),
+        )
+    })?;
 
     let mux_stm = if let Some(snapshot) = snapshot.as_ref() {
         M::restore_snapshot(snapshot.snapshot())?
@@ -959,6 +976,45 @@ fn verify_checkpoint_pairing(
             actual: snapshot_checksum,
         });
     }
+    Ok(())
+}
+
+/// Remove each file in `metadata_dir` with the segment prefix that `listed`
+/// does not name.
+///
+/// Such a file is a segment file that no root lists, or the temporary file of
+/// a segment write that did not end. `listed` is the list of the root that
+/// boot loaded and trusts, empty without a root. A file that cannot be removed
+/// stays for the next boot.
+///
+/// # Errors
+/// [`std::io::Error`] if the directory cannot be persisted or read. Nothing is
+/// removed before the directory is persisted.
+pub fn remove_unlisted_segment_files(
+    metadata_dir: &Path,
+    listed: &[SegmentRef],
+) -> std::io::Result<()> {
+    // A process that stopped between the rename of a root and the directory
+    // sync left a root that a power loss can still revert. The removal trusts
+    // the root that was loaded, so that root must be durable first.
+    std::fs::File::open(metadata_dir)?.sync_all()?;
+    let listed: AHashSet<String> = listed.iter().map(SegmentRef::file_name).collect();
+    for entry in std::fs::read_dir(metadata_dir)? {
+        let name = entry?.file_name();
+        if !name
+            .as_encoded_bytes()
+            .starts_with(SEGMENT_FILE_PREFIX.as_bytes())
+            || name.to_str().is_some_and(|name| listed.contains(name))
+        {
+            continue;
+        }
+        let path = metadata_dir.join(name);
+        if let Err(error) = std::fs::remove_file(&path) {
+            tracing::warn!(path = %path.display(), %error, "an unlisted segment file was not removed");
+        }
+    }
+    // No second directory sync: a power loss can bring back a removed file, and
+    // the next boot removes it again.
     Ok(())
 }
 
@@ -2011,6 +2067,7 @@ mod tests {
             snapshot.snapshot_mut().streams = Some(StreamsSnapshot {
                 lifecycle_intents: std::collections::BTreeMap::default(),
                 retired_origins: std::collections::BTreeMap::default(),
+                segments: Vec::new(),
                 items: Vec::new(),
                 revision: CURRENT_REVISION,
                 namespace_revision: CURRENT_REVISION,

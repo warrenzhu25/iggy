@@ -78,7 +78,7 @@ use message_bus::replica::handshake::{CompatibleRelease, ReplicaHandshakeCtx};
 use message_bus::transports::tls::install_default_crypto_provider;
 use message_bus::{IggyMessageBus, MessageBus, ReplicaOwnerTable};
 use metadata::change_log::{ChangeLogCapacities, MetadataChangeLog};
-use metadata::impls::metadata::StreamsFrontend;
+use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::impls::recovery::recover;
 use metadata::{AppliedFrontier, ReplicaIdentity};
 use server_common::Message;
@@ -102,7 +102,7 @@ use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
 const STORAGE_FORMAT_TEMP_FILE: &str = "storage-format.tmp";
-pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
+pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-METADATA-SEGMENTS-1\n";
 
 /// Load the server configuration from the active config provider.
 ///
@@ -849,7 +849,16 @@ async fn shard_main(
     // Seed the coordinator's last-checkpoint pairing so the first post-boot
     // view-change superblock write records the real (checkpoint_op, checksum)
     // instead of (0, 0). No-op on peer shards, which have no coordinator.
-    metadata.seed_checkpoint_ref(checkpoint_seed.0, checkpoint_seed.1);
+    // The seed takes the segment files that the recovered root lists, so the
+    // first root that drops one removes its file.
+    metadata.seed_checkpoint_ref(
+        checkpoint_seed.0,
+        checkpoint_seed.1,
+        metadata
+            .snapshot
+            .as_ref()
+            .map_or_default(IggySnapshot::segments),
+    );
     // Keep the forced-checkpoint margin >= the configured prepare-queue
     // depth: ops already pipelined while a checkpoint runs append into that
     // margin (config validation keeps journal_slots >= 4x this).
@@ -1587,6 +1596,7 @@ mod tests {
             b"IGGY-METADATA-CHANGE-LOG-2\n",
             b"IGGY-METADATA-CHANGE-LOG-3\n",
             b"IGGY-TIERED-SEGMENT-CHAIN-1\n",
+            b"IGGY-TIERED-SEGMENT-CHAIN-2\n",
             &STORAGE_FORMAT[..STORAGE_FORMAT.len() - 1],
         ] {
             std::fs::write(&marker, format).unwrap();

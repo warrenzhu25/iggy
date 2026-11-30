@@ -10713,6 +10713,8 @@ where
         // install would otherwise be silently dropped.
         let mut snapshot: Option<Vec<u8>> = None;
         let mut table: Option<(Vec<u8>, u64)> = None;
+        // In manifest order, which is the order of the list in the snapshot.
+        let mut segments: Vec<Vec<u8>> = Vec::new();
         let mut damaged = false;
         for (index, artifact) in session.artifacts.into_iter().enumerate() {
             let actual = consensus::state_artifact_checksum(&artifact.buf);
@@ -10731,6 +10733,7 @@ where
                 consensus::artifact_kind::CLIENT_TABLE => {
                     table = Some((artifact.buf, artifact.entry.frontier));
                 }
+                consensus::artifact_kind::METADATA_STREAM_SEGMENT => segments.push(artifact.buf),
                 kind => {
                     tracing::error!(
                         shard = self.id,
@@ -10747,7 +10750,7 @@ where
             None
         } else if let (Some(snapshot), Some((table_bytes, table_frontier))) = (snapshot, table) {
             match consensus::ClientTable::decode(&table_bytes) {
-                Ok(table) => Some((snapshot, table, table_frontier)),
+                Ok(table) => Some((snapshot, segments, table, table_frontier)),
                 Err(error) => {
                     tracing::error!(
                         shard = self.id,
@@ -10765,7 +10768,7 @@ where
             None
         };
 
-        let Some((snapshot, table, table_frontier)) = decoded else {
+        let Some((snapshot, segments, table, table_frontier)) = decoded else {
             // Damage is usually transit corruption, which a re-fetch fixes. But
             // it can also be permanent -- a peer whose artifacts this build
             // cannot decode, or an unknown artifact kind -- and that re-offers
@@ -10802,7 +10805,7 @@ where
         consensus.set_state_transfer_stage(consensus::StateTransferStage::Installing);
         match planes
             .0
-            .install_state_transfer(&snapshot, table, table_frontier, commit_op)
+            .install_state_transfer(&snapshot, segments, table, table_frontier, commit_op)
             .await
         {
             Ok(outcome) => {
@@ -18693,9 +18696,13 @@ mod adopted_view_retention_tests {
         restarted.set_state_transfer_stage(StateTransferStage::Fetching);
         restarted.set_state_transfer_stage(StateTransferStage::Installing);
         runtime
-            .block_on(Box::pin(
-                metadata.install_state_transfer(&encoded, table, CHECKPOINT, CHECKPOINT),
-            ))
+            .block_on(Box::pin(metadata.install_state_transfer(
+                &encoded,
+                Vec::new(),
+                table,
+                CHECKPOINT,
+                CHECKPOINT,
+            )))
             .unwrap();
         restarted.set_state_transfer_stage(StateTransferStage::Idle);
 

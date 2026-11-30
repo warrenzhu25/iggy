@@ -11586,7 +11586,7 @@ mod tests {
             ));
         }
         stream.topics.insert(topic);
-        inner.items.insert(Arc::new(stream));
+        inner.items.insert(Arc::new(stream), 0);
         let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
         let metadata = IggyMetadata::new(None, None, None, None, metadata, None);
         let (sender, inbox, replies) = shard_channel(0, 2, 1);

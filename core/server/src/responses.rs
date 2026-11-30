@@ -1703,8 +1703,8 @@ mod tests {
         }
         let mut hidden = Stream::new(Arc::from("hidden"), created_at);
         hidden.options = unreadable();
-        let readable_slot = streams.items.insert(Arc::new(readable));
-        let hidden_slot = streams.items.insert(Arc::new(hidden));
+        let readable_slot = streams.items.insert(Arc::new(readable), 0);
+        let hidden_slot = streams.items.insert(Arc::new(hidden), 0);
 
         let names = |names: Vec<&WireName>| -> Vec<String> {
             names.iter().map(|name| name.as_str().to_owned()).collect()
@@ -2153,7 +2153,7 @@ mod tests {
             .map(|id| Partition::new(id, id as u64, created_at, 0, 0))
             .collect();
         stream.topics.insert(topic);
-        streams.items.insert(Arc::new(stream));
+        streams.items.insert(Arc::new(stream), 0);
         streams
     }
 
