@@ -5270,6 +5270,8 @@ impl Snapshotable for Streams {
     fn from_snapshot(
         snapshot: Self::Snapshot,
     ) -> Result<Self, crate::stm::snapshot::SnapshotError> {
+        snapshot.validate_segments_folded()?;
+        snapshot.validate_stream_keys()?;
         snapshot.validate_ownership_history(u64::MAX)?;
         snapshot.validate_partition_members()?;
         snapshot.validate_partition_order()?;
@@ -5288,6 +5290,34 @@ impl Snapshotable for Streams {
 const PARTITION_IDS_DO_NOT_ASCEND: &str = "partition ids of a topic do not ascend";
 
 impl StreamsSnapshot {
+    /// A restore takes its streams from `items` and never opens a listed
+    /// file, so the files must be folded into `items` first.
+    pub(crate) const fn validate_segments_folded(&self) -> Result<(), SnapshotError> {
+        if self.segments.is_empty() {
+            Ok(())
+        } else {
+            Err(SnapshotError::InvalidState(
+                "the root needs its segment files",
+            ))
+        }
+    }
+
+    /// A restore sizes the stream slab by its highest key, so a key that no
+    /// stream can hold must not reach it.
+    pub(crate) fn validate_stream_keys(&self) -> Result<(), SnapshotError> {
+        let admitted = self
+            .items
+            .iter()
+            .all(|(stream_key, _)| admits_slab_key(*stream_key, MAX_STREAMS));
+        if admitted {
+            Ok(())
+        } else {
+            Err(SnapshotError::InvalidState(
+                "a stream key is past the stream limit",
+            ))
+        }
+    }
+
     pub(crate) fn validate_partition_members(&self) -> Result<(), SnapshotError> {
         let valid = self
             .items
@@ -9809,6 +9839,65 @@ pub(crate) mod tests {
             assert!(matches!(
                 MetadataSnapshot::decode(&snapshot.encode().unwrap()),
                 Err(SnapshotError::InvalidState(PARTITION_IDS_DO_NOT_ASCEND))
+            ));
+        }
+    }
+
+    /// A restore sizes the stream slab by its highest key, so neither restore
+    /// path may take a key that no stream can hold.
+    #[test]
+    fn given_a_stream_key_at_the_stream_limit_when_restoring_a_snapshot_should_refuse() {
+        const PAST_THE_LIMIT: &str = "a stream key is past the stream limit";
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "s");
+        let streams: Streams = inner.into();
+        let keyed = |key: usize| {
+            let mut section = streams.to_snapshot();
+            section.items[0].0 = key;
+            section
+        };
+        let decoded = |key: usize| {
+            let mut snapshot = MetadataSnapshot::new(1);
+            snapshot.streams = Some(keyed(key));
+            MetadataSnapshot::decode(&snapshot.encode().unwrap())
+        };
+
+        assert!(decoded(MAX_STREAMS - 1).is_ok());
+        assert!(matches!(
+            decoded(MAX_STREAMS),
+            Err(SnapshotError::InvalidState(PAST_THE_LIMIT))
+        ));
+        assert!(matches!(
+            Streams::from_snapshot(keyed(MAX_STREAMS)),
+            Err(SnapshotError::InvalidState(PAST_THE_LIMIT))
+        ));
+    }
+
+    /// A restore reads the inline streams only, so a section that still lists
+    /// its files would restore as an empty catalog.
+    #[test]
+    fn given_a_section_that_lists_segment_files_when_restoring_a_snapshot_should_refuse() {
+        const LISTED: SegmentRef = SegmentRef {
+            id: 0,
+            run: 0,
+            len: 0,
+            checksum: 0,
+        };
+        let no_stream = Streams::from(StreamsInner::new()).to_snapshot();
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "s");
+        let one_stream = Streams::from(inner).to_snapshot();
+
+        for section in [no_stream, one_stream] {
+            assert_eq!(section.segments, []);
+            assert!(Streams::from_snapshot(section.clone()).is_ok());
+            let mut listed = section;
+            listed.segments.push(LISTED);
+            assert!(matches!(
+                Streams::from_snapshot(listed),
+                Err(SnapshotError::InvalidState(
+                    "the root needs its segment files"
+                ))
             ));
         }
     }

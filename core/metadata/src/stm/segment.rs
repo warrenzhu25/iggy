@@ -399,10 +399,9 @@ impl SegmentMerge {
     /// whole, so one record above `step_bytes` is still one step.
     ///
     /// # Errors
-    /// What [`SegmentEntriesReader::read`] returns, and
-    /// [`SnapshotError::InvalidState`] for a stream id that no stream can
-    /// hold. An error while an output ends leaves a part of the input in
-    /// the merge, so drop the merge after any error.
+    /// What [`SegmentEntriesReader::read`] returns. An error while an output
+    /// ends leaves a part of the input in the merge, so drop the merge after
+    /// any error.
     pub(crate) fn add(
         &mut self,
         input: &mut MergeInput<'_>,
@@ -410,17 +409,7 @@ impl SegmentMerge {
     ) -> Result<bool, SnapshotError> {
         match &mut input.stage {
             InputStage::Index(reader) => {
-                let checked = reader.entries.len();
-                let more = reader.read(step_bytes)?;
-                if reader.entries[checked..]
-                    .iter()
-                    .any(|entry| entry.stream_id >= MAX_STREAMS)
-                {
-                    return Err(SnapshotError::InvalidState(
-                        "a segment holds a stream id past the stream limit",
-                    ));
-                }
-                if !more {
+                if !reader.read(step_bytes)? {
                     let entries = std::mem::take(&mut reader.entries);
                     input.stage = InputStage::Entries(entries.into_iter());
                 }
@@ -560,8 +549,9 @@ impl SegmentEntry<'_> {
 ///
 /// # Errors
 /// [`SnapshotError::InvalidState`] unless the records, the index and
-/// `index_len` fill the payload exactly, and for a stream that the segment
-/// holds twice. [`SnapshotError::Deserialize`] if the index does not decode.
+/// `index_len` fill the payload exactly, for a stream id that no stream can
+/// hold, and for a stream that the segment holds twice.
+/// [`SnapshotError::Deserialize`] if the index does not decode.
 pub(crate) fn segment_entries(payload: &[u8]) -> Result<Vec<SegmentEntry<'_>>, SnapshotError> {
     let mut reader = SegmentEntriesReader::new(payload)?;
     while reader.read(usize::MAX)? {}
@@ -626,15 +616,22 @@ impl<'a> SegmentEntriesReader<'a> {
     ///
     /// # Errors
     /// [`SnapshotError::Deserialize`] if an entry does not decode.
-    /// [`SnapshotError::InvalidState`] for a stream that the segment holds
-    /// twice, for bytes after the last entry, and for entries that cover
-    /// more or less than the records.
+    /// [`SnapshotError::InvalidState`] for a stream id that no stream can
+    /// hold, for a stream that the segment holds twice, for bytes after the
+    /// last entry, and for entries that cover more or less than the records.
     fn read(&mut self, step_bytes: usize) -> Result<bool, SnapshotError> {
         let mut read_bytes = 0;
         while self.unread > 0 {
             let (stream_id, record_len) =
                 <(usize, u64)>::deserialize(&mut self.index).map_err(SnapshotError::Deserialize)?;
             self.unread -= 1;
+            // The fold and the merge keep one bit per stream id, and a
+            // restore sizes the stream slab by the highest one.
+            if stream_id >= MAX_STREAMS {
+                return Err(SnapshotError::InvalidState(
+                    "a segment holds a stream id past the stream limit",
+                ));
+            }
             if !self.held.insert(stream_id) {
                 return Err(SnapshotError::InvalidState(
                     "a segment holds a stream twice",
@@ -675,7 +672,7 @@ impl<'a> SegmentEntriesReader<'a> {
 pub(crate) struct SegmentFold {
     /// Each stream that a segment so far held, also one whose newest entry
     /// removed it.
-    held: AHashSet<usize>,
+    held: BitSet,
     streams: Vec<(usize, StreamSnapshot)>,
     /// The index entries of the segments folded so far.
     entries: usize,
@@ -1928,6 +1925,13 @@ pub(crate) mod tests {
                     &index_of(&[(KEY, record_len), (KEY, REMOVED_RECORD_LEN)]),
                 ),
             ),
+            (
+                "a stream id past the stream limit",
+                payload(
+                    &record,
+                    &index_of(&[(KEY, record_len), (MAX_STREAMS, REMOVED_RECORD_LEN)]),
+                ),
+            ),
         ];
         let good = one_record(KEY, &record);
 
@@ -1973,21 +1977,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn given_a_stream_id_that_no_stream_can_hold_when_merging_should_refuse_the_input() {
+    fn given_a_stream_id_that_no_stream_can_hold_when_merging_or_folding_should_refuse_the_segment()
+    {
+        const PAST_THE_LIMIT: &str = "a segment holds a stream id past the stream limit";
         let removed = |stream_id| payload(&[], &index_of(&[(stream_id, REMOVED_RECORD_LEN)]));
         let mut merge = SegmentMerge::new(FILE_BYTES_MAX, KEEPS_REMOVED);
 
         for stream_id in [MAX_STREAMS, usize::MAX] {
+            let segment = removed(stream_id);
             assert_eq!(
-                refusal(add_in_steps(&mut merge, &removed(stream_id), usize::MAX)),
-                "a segment holds a stream id past the stream limit",
-                "stream {stream_id}"
+                refusal(add_in_steps(&mut merge, &segment, usize::MAX)),
+                PAST_THE_LIMIT,
+                "the merge of stream {stream_id}"
+            );
+            assert_eq!(
+                refusal(SegmentFold::default().add(&segment)),
+                PAST_THE_LIMIT,
+                "the fold of stream {stream_id}"
             );
         }
         let highest = removed(MAX_STREAMS - 1);
         add_in_steps(&mut merge, &highest, usize::MAX).unwrap();
         assert_eq!(merge.take_completed(), Vec::<Vec<u8>>::new());
         end_in_steps(&mut merge, usize::MAX);
-        assert_eq!(merge.take_completed(), [highest]);
+        assert_eq!(merge.take_completed(), std::slice::from_ref(&highest));
+        let mut fold = SegmentFold::default();
+        fold.add(&highest).unwrap();
+        assert_eq!(
+            fold.counts(),
+            SegmentCounts {
+                entries: 1,
+                streams: 0
+            }
+        );
     }
 }

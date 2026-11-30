@@ -467,14 +467,8 @@ impl MetadataSnapshot {
     /// Every restore validates first, so the refusal of listed segment files
     /// here keeps a root from restoring as an empty catalog.
     pub(crate) fn validate(&self) -> Result<(), SnapshotError> {
-        if self
-            .streams
-            .as_ref()
-            .is_some_and(|streams| !streams.segments.is_empty())
-        {
-            return Err(SnapshotError::InvalidState(
-                "the root needs its segment files",
-            ));
+        if let Some(streams) = &self.streams {
+            streams.validate_segments_folded()?;
         }
         validate_credentials(
             self.users.as_ref(),
@@ -482,6 +476,7 @@ impl MetadataSnapshot {
             self.sequence_number,
         )?;
         if let Some(streams) = &self.streams {
+            streams.validate_stream_keys()?;
             streams.validate_ownership_history(self.sequence_number)?;
             streams.validate_partition_members()?;
             streams.validate_partition_order()?;

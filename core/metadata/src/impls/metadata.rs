@@ -8583,6 +8583,7 @@ mod tests {
     use message_bus::{BusMessage, ConnectionLostFn, JoinHandle, ReplicaForwardFn, SendError};
     use server_common::MESSAGE_ALIGN;
     use server_common::iobuf::Frozen;
+    use server_common::sharding::MAX_STREAMS;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
@@ -10138,6 +10139,42 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    /// A restore sizes the stream slab by its highest key. The read of a
+    /// segment file refuses a key that no stream can hold, and the check of
+    /// the section refuses it in a root that holds its streams.
+    #[compio::test]
+    async fn given_a_stream_key_at_the_stream_limit_when_loading_should_refuse_it_inline_or_in_a_segment_file()
+     {
+        let mut checkpoint = SegmentedCheckpoint::write().await;
+        let root = checkpoint.root_path();
+        let streams = checkpoint.inline.snapshot.streams.as_mut().unwrap();
+        let (stream_id, stream) = streams.items.last_mut().unwrap();
+        *stream_id = MAX_STREAMS;
+        let record = rmp_serde::to_vec(&(MAX_STREAMS, &*stream)).unwrap();
+        let newest = one_record(MAX_STREAMS, &record);
+
+        checkpoint.write_segment_file(checkpoint.next_segment_id(), newest);
+        checkpoint.write_root(checkpoint.segments.clone()).await;
+        let in_a_segment_file = IggySnapshot::load(&root).unwrap_err();
+        checkpoint.inline.persist(&root).await.unwrap();
+        let inline = IggySnapshot::load(&root).unwrap_err();
+
+        assert!(
+            matches!(
+                in_a_segment_file,
+                SnapshotError::InvalidState("a segment holds a stream id past the stream limit")
+            ),
+            "{in_a_segment_file:?}"
+        );
+        assert!(
+            matches!(
+                inline,
+                SnapshotError::InvalidState("a stream key is past the stream limit")
+            ),
+            "{inline:?}"
+        );
     }
 
     #[compio::test]
