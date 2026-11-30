@@ -1153,6 +1153,12 @@ pub struct SnapshotCoordinator<M> {
     last_checkpoint: Cell<(u64, u128)>,
     /// The segment files that the root of `last_checkpoint` lists, oldest first.
     checkpoint_segments: RefCell<Vec<SegmentRef>>,
+    /// Whether a merge or a state transfer offer met a listed segment file
+    /// that did not read as its listed file. The next capture then holds
+    /// every stream, and its root lists none of the old files. Else each
+    /// later root lists the file again, and the next boot refuses that root.
+    /// Only the root of such a capture clears it, see [`Self::write_capture`].
+    listed_segment_unreadable: Cell<bool>,
     /// The ids of the segment files that this process knows and that
     /// `checkpoint_segments` does not list, except the outputs of a merge
     /// that runs or waits. Only [`Self::remove_leftover_segments`] removes
@@ -1221,6 +1227,7 @@ impl<M> SnapshotCoordinator<M> {
             checkpoint_margin: Cell::new(Self::CHECKPOINT_MARGIN),
             last_checkpoint: Cell::new((0, 0)),
             checkpoint_segments: RefCell::default(),
+            listed_segment_unreadable: Cell::new(false),
             leftover_segments: RefCell::default(),
             merge_running: Cell::new(false),
             merge_result: RefCell::default(),
@@ -1352,9 +1359,10 @@ impl<M> SnapshotCoordinator<M> {
     /// so every part belongs to the same frontier.
     ///
     /// The capture holds the streams written after the last checkpoint, which
-    /// it records as its reference. The caller holds `checkpoint_lock` from
-    /// here through [`Self::persist_capture`], so that checkpoint stays the
-    /// last one.
+    /// it records as its reference. It holds every stream when that
+    /// checkpoint has no segment file, or has one that did not read. The
+    /// caller holds `checkpoint_lock` from here through
+    /// [`Self::persist_capture`], so that checkpoint stays the last one.
     fn capture(
         &self,
         stm: &M,
@@ -1371,10 +1379,16 @@ impl<M> SnapshotCoordinator<M> {
         // file to build on. Changes alone would then lose every older stream at
         // the next boot, so the capture holds every stream.
         //
+        // A listed file that did not read is the same case. Only memory is
+        // known to hold its streams, and a root that builds on the list would
+        // list it again.
+        //
         // With a floor, the changes complete the files of the reference. An
         // install can restore the state of a peer and keep those files. That is
         // sound because each replica holds the same streams at one op.
-        let floor = (!self.checkpoint_segments.borrow().is_empty()).then_some(reference.0);
+        let floor = (!self.checkpoint_segments.borrow().is_empty()
+            && !self.listed_segment_unreadable.get())
+        .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
         capture.reference = reference;
         // Fold in the client table and the change log, which the capture does not
@@ -1398,7 +1412,8 @@ impl<M> SnapshotCoordinator<M> {
     ///
     /// The streams of the capture go to new segment files. The root lists the
     /// files of the reference, with the outputs of a waiting merge in place
-    /// of its inputs, then the new ones. A capture without a stream writes no
+    /// of its inputs, then the new ones. The root of a capture of every
+    /// stream lists only the new ones. A capture without a stream writes no
     /// file.
     ///
     /// Once the root is durable, the leftover segment files are removed. A
@@ -1444,6 +1459,11 @@ impl<M> SnapshotCoordinator<M> {
     /// inputs stay listed in the reference and its outputs are no leftovers,
     /// so no file of either is removed, whichever root is on disk.
     ///
+    /// The root of a capture without a floor builds on no file of the
+    /// reference, so a waiting merge is void for it. Once that root is
+    /// recorded, no file that a reader met is listed, and
+    /// `listed_segment_unreadable` is cleared. A failed write keeps it.
+    ///
     /// # Errors
     /// What [`Self::write_segment`], [`MetadataCapture::list_segments`] and
     /// [`Self::write_root`] return. The files that were written are leftovers
@@ -1454,13 +1474,21 @@ impl<M> SnapshotCoordinator<M> {
         mut capture: MetadataCapture,
     ) -> Result<(u128, CheckpointSizes), SnapshotError> {
         let checkpoint_op = capture.sequence_number;
+        // Read from the capture, never from `listed_segment_unreadable`: a
+        // reader can set that between the capture and this write. Changes on
+        // an empty list would lose every older stream.
+        let builds_on_reference = capture.floor.is_some();
         let changes = std::mem::take(&mut capture.changes);
         let mut sizes = CheckpointSizes {
             changed_streams: changes.len(),
             ..CheckpointSizes::default()
         };
         let mut encoder = SegmentEncoder::new(changes, self.segment_bytes_max.get());
-        let mut segments = self.checkpoint_segments.borrow().clone();
+        let mut segments = if builds_on_reference {
+            self.checkpoint_segments.borrow().clone()
+        } else {
+            Vec::new()
+        };
         // Consumed after the root only if adopted here: a merge that ends
         // during the writes below waits for the next checkpoint.
         let adopted = self.adopt_merge(&mut segments);
@@ -1481,12 +1509,16 @@ impl<M> SnapshotCoordinator<M> {
         if adopted {
             self.merge_result.take();
         }
+        if !builds_on_reference {
+            self.listed_segment_unreadable.set(false);
+        }
         sizes.root_bytes = root.len;
         Ok((root.checksum, sizes))
     }
 
     /// Put the outputs of the waiting merge in place of its inputs in
-    /// `segments`, the list of the reference. Returns whether it did.
+    /// `segments`, the list that a root builds on: the list of the reference,
+    /// or no file for a capture of every stream. Returns whether it did.
     ///
     /// The result is void when its inputs are not adjacent and in order in
     /// `segments`, or when it dropped the removed entries and its inputs do
@@ -1663,8 +1695,10 @@ impl<M> SnapshotCoordinator<M> {
     ///
     /// An input that left the list ends the merge without a log line: an
     /// install replaced the list. An input that is still listed and does not
-    /// read as its listed file ends it with an error line. Nothing keeps a
-    /// record of it, so the next merge reads it again and logs again.
+    /// read as its listed file ends it with an error line and sets
+    /// `listed_segment_unreadable`, so the root of the next checkpoint lists
+    /// none of the old files. A merge that starts ahead of that root reads
+    /// the input again and logs again.
     #[allow(clippy::future_not_send)]
     async fn merge_segments(&self, bus: &impl MessageBus, replica_id: u8) {
         let Some(running) = RunningMerge::start(self) else {
@@ -1685,13 +1719,23 @@ impl<M> SnapshotCoordinator<M> {
             Ok(Some(merged)) => merged,
             Ok(None) => return,
             Err(MergeStop::Damaged { path, error }) => {
+                self.listed_segment_unreadable.set(true);
+                // Only the read of an input gives `SnapshotError::Io`. An
+                // absent file is damage of the list, another I/O error can
+                // pass.
+                let message = match &error {
+                    SnapshotError::Io(read) if read.kind() != io::ErrorKind::NotFound => {
+                        "a listed segment file did not read, so the segment merge stopped"
+                    }
+                    _ => "a listed segment file is damaged, so the segment merge stopped",
+                };
                 error!(
                     target: "iggy.metadata.diag",
                     plane = "metadata",
                     replica_id,
                     path = %path.display(),
                     %error,
-                    "a listed segment file is damaged, so the segment merge stopped"
+                    "{message}"
                 );
                 #[cfg(test)]
                 DAMAGED_MERGE_INPUTS.set(DAMAGED_MERGE_INPUTS.get() + 1);
@@ -3850,7 +3894,8 @@ where
     /// file, in list order, verified and stripped the same way. The list is
     /// the one of the last recorded checkpoint, so `snapshot.bin` is served
     /// only while it is the root of that checkpoint. A listed file that is
-    /// absent or is not the listed file refuses the offer. So does a list
+    /// absent or is not the listed file refuses the offer, until the next
+    /// checkpoint writes every stream to new files. So does a list
     /// longer than a state manifest holds, before any file is read.
     ///
     /// The snapshot may be stale, which costs nothing: the receiver
@@ -3964,7 +4009,13 @@ where
             Rc::new(root),
         );
         let segment_artifacts = self
-            .offer_segment_artifacts(coordinator.io, &path, &segments, generation)
+            .offer_segment_artifacts(
+                coordinator,
+                consensus.replica(),
+                &path,
+                &segments,
+                generation,
+            )
             .await?;
         // Every await is behind this point, so the frontiers below are one read.
         if !is_caught_up_primary_except_barrier(consensus) {
@@ -4005,27 +4056,41 @@ where
     /// [`StateTransferUnavailable::SnapshotReplaced`] once the snapshot
     /// generation is not `generation`, which is checked after every await.
     /// [`StateTransferUnavailable::SnapshotUnreadable`] for a file that is
-    /// absent or is not the listed file.
+    /// absent or is not the listed file. An error line names that file, and
+    /// `coordinator` records it, so the root of the next checkpoint lists
+    /// none of the old files.
     #[allow(clippy::future_not_send)]
     async fn offer_segment_artifacts(
         &self,
-        io: SnapshotIo,
+        coordinator: &SnapshotCoordinator<M>,
+        replica_id: u8,
         root_path: &Path,
         segments: &[SegmentRef],
         generation: u64,
     ) -> Result<Vec<(consensus::StateArtifact, Rc<Vec<u8>>)>, StateTransferUnavailable> {
+        let io = coordinator.io;
         let mut artifacts = Vec::with_capacity(segments.len());
         for segment in segments {
-            let read = io
-                .read(&root_path.with_file_name(segment.file_name()))
-                .await;
+            let path = root_path.with_file_name(segment.file_name());
+            let read = io.read(&path).await;
             if self.snapshot_generation.get() != generation {
                 return Err(StateTransferUnavailable::SnapshotReplaced);
             }
-            let mut file =
-                read.map_err(|source| StateTransferUnavailable::SnapshotUnreadable(source.into()))?;
+            let unreadable = |error: SnapshotError| {
+                coordinator.listed_segment_unreadable.set(true);
+                error!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id,
+                    path = %path.display(),
+                    %error,
+                    "a listed segment file is unreadable, so the state transfer offer was refused"
+                );
+                StateTransferUnavailable::SnapshotUnreadable(error)
+            };
+            let mut file = read.map_err(|source| unreadable(source.into()))?;
             let payload_len = listed_segment_payload(&file, segment)
-                .map_err(StateTransferUnavailable::SnapshotUnreadable)?
+                .map_err(unreadable)?
                 .len();
             file.truncate(payload_len);
             artifacts.push((
@@ -11945,21 +12010,43 @@ mod tests {
         }
     }
 
+    /// What happens to a listed segment file outside this process.
+    #[derive(Debug, Clone, Copy)]
+    enum ListedFileFault {
+        /// A bit of its payload flips, so its checksum is another one.
+        Damaged,
+        /// The file is gone, so its read ends with `NotFound`.
+        Removed,
+    }
+
+    /// The bits that [`break_listed_file`] flips in the first byte of a file.
+    const DAMAGE_MASK: u8 = 1;
+    /// The position, in the list of [`checkpoint_three_runs`], of the file of
+    /// stream 2. No other file of that list holds the stream.
+    const ONLY_FILE_OF_ITS_STREAM: usize = 2;
+
+    /// Applies `fault` to the file of `segment` in the directory of `root`.
+    fn break_listed_file(root: &Path, segment: &SegmentRef, fault: ListedFileFault) {
+        let path = root.with_file_name(segment.file_name());
+        match fault {
+            ListedFileFault::Damaged => {
+                let mut file = std::fs::read(&path).unwrap();
+                file[0] ^= DAMAGE_MASK;
+                std::fs::write(&path, file).unwrap();
+            }
+            ListedFileFault::Removed => std::fs::remove_file(&path).unwrap(),
+        }
+    }
+
     #[compio::test]
     async fn given_a_damaged_listed_input_when_merging_should_log_one_error_a_try_and_leave_no_output_after_the_next_checkpoint()
      {
         const TRIES: u64 = 2;
-        /// The bits that the test flips in the first byte of the oldest input.
-        const DAMAGE_MASK: u8 = 1;
         let (_directory, metadata) = catalog_replica();
         let coordinator = metadata.coordinator.as_ref().unwrap();
         let root = coordinator.snapshot_path();
         let inputs = checkpoint_three_runs(&metadata).await;
-        let oldest = root.with_file_name(inputs[0].file_name());
-        let intact = std::fs::read(&oldest).unwrap();
-        let mut damaged = intact.clone();
-        damaged[0] ^= DAMAGE_MASK;
-        std::fs::write(&oldest, &damaged).unwrap();
+        break_listed_file(&root, &inputs[0], ListedFileFault::Damaged);
         let errors = DAMAGED_MERGE_INPUTS.get();
 
         for try_number in 1..=TRIES {
@@ -11976,13 +12063,229 @@ mod tests {
             usize::try_from(TRIES).unwrap() * THREE_RUNS_OUTPUTS,
             "each try wrote every output ahead of the oldest input"
         );
-        // The check after each root loads every listed file.
-        std::fs::write(&oldest, &intact).unwrap();
+        // The check after each root loads every listed file, so this root
+        // lists no input: the oldest one is still damaged.
         commit_stream(&metadata.mux_stm, THREE_RUNS_OP + 1, "after-the-damage");
         checkpoint_at(&metadata, THREE_RUNS_OP + 1).await.unwrap();
         let listed = coordinator.checkpoint_segments.borrow().clone();
-        assert_eq!(listed.get(..inputs.len()), Some(&inputs[..]));
+        assert!(listed.iter().all(|file| !inputs.contains(file)));
         assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+    }
+
+    /// Runs a merge of `coordinator` that must end at a listed input that
+    /// does not read.
+    #[allow(clippy::future_not_send)]
+    async fn merge_into_a_broken_input(coordinator: &SnapshotCoordinator<TestMux>) {
+        let errors = DAMAGED_MERGE_INPUTS.get();
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+        assert_eq!(
+            DAMAGED_MERGE_INPUTS.get(),
+            errors + 1,
+            "the merge did not read the broken file"
+        );
+    }
+
+    /// Fails unless the root at `root` loads to the state of `mux`, and its
+    /// directory holds the segment files of `listed` and no other.
+    #[track_caller]
+    fn assert_root_loads_the_state(root: &Path, mux: &TestMux, listed: &[SegmentRef]) {
+        let loaded = IggySnapshot::load(root);
+        assert!(
+            loaded.is_ok(),
+            "the root lists a file that does not read: {:?}",
+            loaded.err()
+        );
+        assert_eq!(loaded_state_bytes(root), state_bytes(mux));
+        assert_eq!(segment_file_names(root), listed_file_names(listed));
+    }
+
+    /// Breaks the only file of a stream with `fault`. A checkpoint then lists
+    /// the file again, a merge reads it, and the checkpoint after the merge
+    /// must write a root that loads to the state in memory.
+    #[allow(clippy::future_not_send)]
+    async fn checkpoint_after_a_merge_read(fault: ListedFileFault) {
+        const UNAWARE_OP: u64 = THREE_RUNS_OP + 1;
+        const REPAIR_OP: u64 = UNAWARE_OP + 1;
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        // The check after each root loads every listed file, and the root at
+        // `UNAWARE_OP` lists the broken one: no reader met it by then.
+        coordinator.verify_checkpoints.set(false);
+        let inputs = checkpoint_three_runs(&metadata).await;
+        break_listed_file(&root, &inputs[ONLY_FILE_OF_ITS_STREAM], fault);
+        commit_topic(mux, UNAWARE_OP, 0, "second-topic");
+        checkpoint_at(&metadata, UNAWARE_OP).await.unwrap();
+        let unaware = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            first_merge_input(&unaware),
+            Some(0),
+            "the merge must read the broken file"
+        );
+
+        merge_into_a_broken_input(coordinator).await;
+        commit_stream(mux, REPAIR_OP, "after-the-merge");
+        checkpoint_at(&metadata, REPAIR_OP).await.unwrap();
+
+        let repaired = coordinator.checkpoint_segments.borrow().clone();
+        assert_root_loads_the_state(&root, mux, &repaired);
+        assert!(
+            repaired.iter().all(|file| !unaware.contains(file)),
+            "the root lists a file of the list that held the broken one"
+        );
+        let (recovered, removed) = recover_crash_image(directory.path()).await;
+        assert_eq!(recovered, state_bytes(mux));
+        assert_eq!(removed, BTreeSet::new());
+
+        commit_stream(mux, REPAIR_OP + 1, "after-the-repair");
+        checkpoint_at(&metadata, REPAIR_OP + 1).await.unwrap();
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            listed.get(..repaired.len()),
+            Some(&repaired[..]),
+            "a checkpoint on a list that reads must write only its changes"
+        );
+        assert_root_loads_the_state(&root, mux, &listed);
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_listed_segment_file_when_a_merge_reads_it_should_write_every_stream_at_the_next_checkpoint()
+     {
+        checkpoint_after_a_merge_read(ListedFileFault::Damaged).await;
+    }
+
+    #[compio::test]
+    async fn given_a_removed_listed_segment_file_when_a_merge_reads_it_should_write_every_stream_at_the_next_checkpoint()
+     {
+        checkpoint_after_a_merge_read(ListedFileFault::Removed).await;
+    }
+
+    /// A merge runs beside the checkpoints, so it can find the file between a
+    /// capture and its write. That capture holds only changes. They complete
+    /// the old list and no other.
+    #[compio::test]
+    async fn given_a_listed_file_that_a_merge_finds_damaged_after_a_capture_when_the_capture_is_written_should_keep_the_old_list_and_write_every_stream_at_the_next_checkpoint()
+     {
+        const CAPTURED_OP: u64 = THREE_RUNS_OP + 1;
+        const REPAIR_OP: u64 = CAPTURED_OP + 1;
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        // The check after each root loads every listed file, and the root at
+        // `CAPTURED_OP` lists the damaged one.
+        coordinator.verify_checkpoints.set(false);
+        let inputs = checkpoint_three_runs(&metadata).await;
+        commit_stream(mux, CAPTURED_OP, "captured");
+        let changes = capture_at(&metadata, CAPTURED_OP);
+        break_listed_file(
+            &root,
+            &inputs[ONLY_FILE_OF_ITS_STREAM],
+            ListedFileFault::Damaged,
+        );
+        merge_into_a_broken_input(coordinator).await;
+
+        coordinator.persist_capture(changes).await.unwrap();
+
+        let written = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            written.get(..inputs.len()),
+            Some(&inputs[..]),
+            "a capture of changes was written on another list than the one it completes"
+        );
+        commit_stream(mux, REPAIR_OP, "after-the-write");
+        checkpoint_at(&metadata, REPAIR_OP).await.unwrap();
+        let repaired = coordinator.checkpoint_segments.borrow().clone();
+        assert_root_loads_the_state(&root, mux, &repaired);
+        assert!(repaired.iter().all(|file| !written.contains(file)));
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_listed_segment_file_when_the_root_after_its_read_fails_after_its_rename_should_write_every_stream_again_at_the_next_checkpoint()
+     {
+        const FAILED_OP: u64 = THREE_RUNS_OP + 1;
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        let inputs = checkpoint_three_runs(&metadata).await;
+        break_listed_file(
+            &root,
+            &inputs[ONLY_FILE_OF_ITS_STREAM],
+            ListedFileFault::Damaged,
+        );
+        merge_into_a_broken_input(coordinator).await;
+        commit_stream(mux, FAILED_OP, "renamed");
+
+        STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::Renamed));
+        checkpoint_at(&metadata, FAILED_OP).await.unwrap_err();
+
+        assert_eq!(
+            *coordinator.checkpoint_segments.borrow(),
+            inputs,
+            "a root write that failed moved the list"
+        );
+        let (on_disk, _) = recover_crash_image(directory.path()).await;
+        assert_eq!(
+            on_disk,
+            state_bytes(mux),
+            "the root on disk must hold every stream"
+        );
+        commit_stream(mux, FAILED_OP + 1, "after-the-failure");
+        checkpoint_at(&metadata, FAILED_OP + 1).await.unwrap();
+
+        let repaired = coordinator.checkpoint_segments.borrow().clone();
+        assert_root_loads_the_state(&root, mux, &repaired);
+        assert!(repaired.iter().all(|file| !inputs.contains(file)));
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_listed_segment_file_when_an_offer_reads_it_should_refuse_and_offer_every_stream_after_the_next_checkpoint()
+     {
+        const REPAIR_OP: u64 = THREE_RUNS_OP + 1;
+        let (_directory, replica) = offering_replica();
+        let coordinator = replica.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &replica.mux_stm;
+        let inputs = checkpoint_three_runs(&replica).await;
+        commit_stream(mux, REPAIR_OP, "after-the-runs");
+        replica
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(REPAIR_OP, REPAIR_OP);
+        break_listed_file(
+            &root,
+            &inputs[ONLY_FILE_OF_ITS_STREAM],
+            ListedFileFault::Damaged,
+        );
+
+        let refused = replica.state_transfer_offer().await;
+
+        assert!(
+            matches!(
+                &refused,
+                Err(StateTransferUnavailable::SnapshotUnreadable(
+                    SnapshotError::ChecksumMismatch { .. }
+                ))
+            ),
+            "{:?}",
+            refused.err()
+        );
+        checkpoint_at(&replica, REPAIR_OP).await.unwrap();
+        let repaired = coordinator.checkpoint_segments.borrow().clone();
+        assert_root_loads_the_state(&root, mux, &repaired);
+        let offer = replica.state_transfer_offer().await.unwrap();
+        assert_eq!(offer.len(), FIRST_SEGMENT_ARTIFACT + repaired.len());
+        let receiver_directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(receiver_directory.path(), true).await;
+        install_offer(&receiver, &offer).await.unwrap();
+        assert_eq!(
+            state_bytes(&receiver.mux_stm),
+            state_bytes(mux),
+            "a receiver of the offer holds another state"
+        );
     }
 
     /// A list that holds the inputs of a waiting merge where no checkpoint or
