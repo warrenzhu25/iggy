@@ -412,12 +412,7 @@ pub fn new_shard(
     // The seed takes the segment files that the loaded root lists, so the first
     // root that drops one removes its file.
     if let Some((snapshot, checksum)) = local_checkpoint.as_ref() {
-        metadata.seed_checkpoint_ref(
-            snapshot.snapshot().sequence_number,
-            *checksum,
-            snapshot.segments(),
-            snapshot.segment_counts(),
-        );
+        metadata.seed_checkpoint_ref(snapshot, *checksum);
         if let Some(table) = snapshot.snapshot().client_table.clone() {
             let restored = ClientTable::from_snapshot(table)
                 .expect("the local checkpoint's client table decodes");

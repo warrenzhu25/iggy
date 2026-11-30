@@ -1483,10 +1483,13 @@ impl<M> SnapshotCoordinator<M> {
     /// stream lists only the new ones. A capture without a stream writes no
     /// file.
     ///
-    /// Once the root is durable, the leftover segment files are removed. A
-    /// failed write keeps the pairing. Its new files are removed at once, with
-    /// the outputs of a merge that it adopted, unless the root on disk can
-    /// list them.
+    /// Once the root is durable, the leftover segment files are removed. With
+    /// `leftovers_wait_for_job` they stay leftovers instead, for the next
+    /// checkpoint job, install or boot.
+    ///
+    /// A failed write keeps the pairing. Its new files are removed at once in
+    /// both cases, with the outputs of a merge that it adopted, unless the
+    /// root on disk can list them. The retry can need their space.
     ///
     /// # Errors
     /// [`SnapshotError::InvalidState`] for a capture whose reference is not
@@ -1497,6 +1500,7 @@ impl<M> SnapshotCoordinator<M> {
     async fn persist_capture(
         &self,
         capture: MetadataCapture,
+        leftovers_wait_for_job: bool,
     ) -> Result<(u128, CheckpointSizes), SnapshotError> {
         capture.validate_credentials()?;
         // The changes of a capture complete only the files of its reference.
@@ -1510,7 +1514,9 @@ impl<M> SnapshotCoordinator<M> {
         #[cfg(any(test, feature = "simulator"))]
         let every_stream = capture.every_stream.take();
         let written = self.write_capture(capture).await;
-        self.remove_leftover_segments().await;
+        if written.is_err() || !leftovers_wait_for_job {
+            self.remove_leftover_segments().await;
+        }
         #[cfg(any(test, feature = "simulator"))]
         if let (Ok(_), Some(every_stream)) = (&written, every_stream) {
             verify_checkpoint_streams(&self.snapshot_path(), checkpoint_op, every_stream);
@@ -1627,7 +1633,7 @@ impl<M> SnapshotCoordinator<M> {
                 });
             if let Some(start) = start {
                 let end = start + result.inputs.len();
-                *segments = [&segments[..start], &result.outputs, &segments[end..]].concat();
+                segments.splice(start..end, result.outputs.iter().copied());
                 return Some(result.dropped_entries);
             }
         }
@@ -1742,7 +1748,8 @@ impl<M> SnapshotCoordinator<M> {
     /// `counts`. Then record that root with [`Self::set_last_checkpoint`]. Returns its checksum, taken
     /// over the bytes as they reach the file, and its length.
     ///
-    /// Every root write goes through here. So `root_on_disk_unknown` is set
+    /// Every root write goes through here, except [`IggySnapshot::persist`],
+    /// which only tests call. So `root_on_disk_unknown` is set
     /// whenever the root on disk can be another root than the recorded one.
     ///
     /// # Errors
@@ -3089,26 +3096,22 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
 
     /// Seed the coordinator's last-checkpoint pairing at boot from the recovered
     /// snapshot, so the first post-boot view-change superblock write records the real
-    /// `(checkpoint_op, checksum)` instead of `(0, 0)`. No-op without a coordinator
-    /// (peer shards, the simulator). Server bootstrap calls this on shard 0 after
-    /// cross-checking the pairing.
+    /// `(checkpoint_op, checksum)` instead of `(0, 0)`. No-op without a coordinator,
+    /// so on a plane without a data directory. Server bootstrap calls this on shard 0
+    /// after cross-checking the pairing.
     ///
-    /// `segments` are the segment files that the root of the snapshot lists, see
-    /// [`IggySnapshot::segments`]. The first root that drops one removes its file.
-    /// `counts` is what those files hold, see [`IggySnapshot::segment_counts`].
-    pub fn seed_checkpoint_ref(
-        &self,
-        checkpoint_op: u64,
-        checkpoint_checksum: u128,
-        segments: &[SegmentRef],
-        counts: SegmentCounts,
-    ) {
+    /// `snapshot` and `checkpoint_checksum` are the pair that one
+    /// [`IggySnapshot::load`] returned. The op, the segment files that the root
+    /// lists and what those files hold all come from that snapshot, so they
+    /// belong to one root. The first root that drops a listed file removes it.
+    pub fn seed_checkpoint_ref(&self, snapshot: &IggySnapshot, checkpoint_checksum: u128) {
         if let Some(coordinator) = &self.coordinator {
+            let checkpoint_op = snapshot.sequence_number();
             coordinator.set_last_checkpoint(
                 checkpoint_op,
                 checkpoint_checksum,
-                segments.to_vec(),
-                counts,
+                snapshot.segments().to_vec(),
+                snapshot.segment_counts(),
             );
             // The snapshot op, even when the superblock pairing lags it: boot
             // accepts that lag and opens the journal with this op as its floor.
@@ -6915,8 +6918,14 @@ where
     ) -> Option<CheckpointTimings> {
         let checkpoint_op = capture.sequence_number;
         let write_started = Instant::now();
+        // The margin path holds `journal_gate`, so each append would wait for
+        // each removal. The next job removes the files instead. Without a
+        // spawner no job runs, and the files would stay until the next boot.
+        let leftovers_wait_for_job =
+            origin == CheckpointOrigin::Inline && self.checkpoint_spawner.borrow().is_some();
         // Boxed, so that no caller of a commit holds the encoders of the write inline.
-        let persisted = Box::pin(coordinator.persist_capture(capture)).await;
+        let persisted =
+            Box::pin(coordinator.persist_capture(capture, leftovers_wait_for_job)).await;
         // Also on an error, which can come after the rename.
         self.clear_state_transfer_offer_cache();
         let write = write_started.elapsed();
@@ -8807,12 +8816,7 @@ mod tests {
     fn seed_checkpoint_ref_from_disk<C, J, S, SB>(metadata: &IggyMetadata<C, J, S, TestMux, SB>) {
         let path = metadata.coordinator.as_ref().unwrap().snapshot_path();
         let (snapshot, checksum) = IggySnapshot::load(&path).unwrap();
-        metadata.seed_checkpoint_ref(
-            snapshot.sequence_number(),
-            checksum,
-            snapshot.segments(),
-            snapshot.segment_counts(),
-        );
+        metadata.seed_checkpoint_ref(&snapshot, checksum);
     }
 
     #[compio::test]
@@ -9404,7 +9408,7 @@ mod tests {
                     change_log,
                 )
                 .unwrap();
-            let (checksum, sizes) = coordinator.persist_capture(capture).await.unwrap();
+            let (checksum, sizes) = coordinator.persist_capture(capture, false).await.unwrap();
 
             let path = coordinator.snapshot_path();
             let (loaded, loaded_checksum) = IggySnapshot::load(&path).unwrap();
@@ -9899,12 +9903,7 @@ mod tests {
                 TestMux::restore_snapshot(snapshot.snapshot()).unwrap(),
                 Some(self.directory.path().to_path_buf()),
             );
-            metadata.seed_checkpoint_ref(
-                snapshot.sequence_number(),
-                checksum,
-                snapshot.segments(),
-                snapshot.segment_counts(),
-            );
+            metadata.seed_checkpoint_ref(&snapshot, checksum);
             metadata
         }
 
@@ -9958,7 +9957,7 @@ mod tests {
         let capture = capture_at(metadata, op);
         let coordinator = metadata.coordinator.as_ref().unwrap();
         coordinator
-            .persist_capture(capture)
+            .persist_capture(capture, false)
             .await
             .map(|(checksum, _)| checksum)
     }
@@ -9987,6 +9986,15 @@ mod tests {
         (snapshot.encode().unwrap(), table)
     }
 
+    /// A snapshot at [`SEGMENTED_CHECKPOINT_OP`] whose root listed `segments`,
+    /// as a load returns it. No file is read, so its counts are zero.
+    fn snapshot_listing(segments: &[SegmentRef]) -> IggySnapshot {
+        IggySnapshot {
+            segments: segments.to_vec(),
+            ..IggySnapshot::new(SEGMENTED_CHECKPOINT_OP)
+        }
+    }
+
     /// A state transfer receiver in the directory of `checkpoint`, with the
     /// checkpoint reference of a boot from its root.
     #[allow(clippy::future_not_send)]
@@ -9995,10 +10003,8 @@ mod tests {
     ) -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
         let receiver = transfer_receiver(checkpoint.directory.path(), true).await;
         receiver.seed_checkpoint_ref(
-            SEGMENTED_CHECKPOINT_OP,
+            &snapshot_listing(&checkpoint.segments),
             checkpoint.root_checksum,
-            &checkpoint.segments,
-            SegmentCounts::default(),
         );
         receiver
     }
@@ -10579,18 +10585,9 @@ mod tests {
             Some(checkpoint.directory.path().to_path_buf()),
         );
 
-        metadata.seed_checkpoint_ref(
-            recovered.snapshot_checkpoint.0,
-            recovered.snapshot_checkpoint.1,
-            metadata
-                .snapshot
-                .as_ref()
-                .map_or_default(IggySnapshot::segments),
-            metadata
-                .snapshot
-                .as_ref()
-                .map_or_default(IggySnapshot::segment_counts),
-        );
+        if let Some(snapshot) = metadata.snapshot.as_ref() {
+            metadata.seed_checkpoint_ref(snapshot, recovered.snapshot_checkpoint.1);
+        }
 
         let coordinator = metadata.coordinator.as_ref().unwrap();
         assert_eq!(
@@ -10870,18 +10867,9 @@ mod tests {
             recovered.mux_stm,
             Some(data_dir.to_path_buf()),
         );
-        metadata.seed_checkpoint_ref(
-            recovered.snapshot_checkpoint.0,
-            recovered.snapshot_checkpoint.1,
-            metadata
-                .snapshot
-                .as_ref()
-                .map_or_default(IggySnapshot::segments),
-            metadata
-                .snapshot
-                .as_ref()
-                .map_or_default(IggySnapshot::segment_counts),
-        );
+        if let Some(snapshot) = metadata.snapshot.as_ref() {
+            metadata.seed_checkpoint_ref(snapshot, recovered.snapshot_checkpoint.1);
+        }
         metadata
     }
 
@@ -11476,7 +11464,7 @@ mod tests {
         let files = directory_files(root.parent().unwrap());
         let reference = checkpoint_reference(coordinator);
 
-        let refused = coordinator.persist_capture(stale).await;
+        let refused = coordinator.persist_capture(stale, false).await;
 
         assert!(
             matches!(refused, Err(SnapshotError::InvalidState(_))),
@@ -12677,7 +12665,7 @@ mod tests {
         );
         merge_into_a_broken_input(coordinator).await;
 
-        coordinator.persist_capture(changes).await.unwrap();
+        coordinator.persist_capture(changes, false).await.unwrap();
 
         let written = coordinator.checkpoint_segments.borrow().clone();
         assert_eq!(
@@ -13282,6 +13270,184 @@ mod tests {
         assert_snapshot_holds_live_state(&md);
     }
 
+    /// The commits of [`fill_backup_to_the_margin_after_a_merge`] after its
+    /// second job. Fewer than a job needs, so the margin comes first. Enough
+    /// that the trim of the margin checkpoint takes the journal off the
+    /// margin, so the job after it can start.
+    const COMMITS_AFTER_THE_MERGE: u64 = JOB_TRIGGER_OP / 2;
+
+    /// Brings a backup to the margin while a merge result waits: two jobs
+    /// ran, some commits followed, and the journal then filled ahead of the
+    /// commits. Returns the op of the next append, which checkpoints inline,
+    /// and the inputs of the merge.
+    #[allow(clippy::future_not_send)]
+    async fn fill_backup_to_the_margin_after_a_merge(
+        md: &JobMetadata,
+        jobs: &JobHandles,
+    ) -> (u64, Vec<SegmentRef>) {
+        const MERGED_OP: u64 = 2 * JOB_TRIGGER_OP;
+        const COMMITTED_OP: u64 = MERGED_OP + COMMITS_AFTER_THE_MERGE;
+        let consensus = md.consensus.as_ref().unwrap();
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let mut started = 0;
+        for op in 1..=COMMITTED_OP {
+            md.on_replicate(job_prepare(md, op)).await;
+            consensus.advance_commit_max(op);
+            md.commit_journal().await;
+            started += await_jobs(jobs).await;
+        }
+        assert_eq!(started, 2, "one job for each half WAL of commits");
+        assert_eq!(coordinator.last_checkpoint().0, MERGED_OP);
+        let inputs =
+            waiting_inputs(coordinator).expect("the second job merges two runs of one size");
+
+        let mut next_op = COMMITTED_OP + 1;
+        while !coordinator.should_checkpoint(md.journal.as_ref().unwrap()) {
+            md.on_replicate(job_prepare(md, next_op)).await;
+            next_op += 1;
+        }
+        assert!(
+            jobs.borrow().is_empty(),
+            "the commits must stay below the next job"
+        );
+        assert_eq!(
+            coordinator.last_checkpoint().0,
+            MERGED_OP,
+            "the journal must reach the margin with no checkpoint after the merge"
+        );
+        (next_op, inputs)
+    }
+
+    /// The margin path holds `journal_gate`, so every append waits for each
+    /// file that it removes.
+    #[compio::test]
+    async fn given_a_job_spawner_when_a_margin_checkpoint_adopts_a_merge_should_leave_the_merge_inputs_to_the_next_job()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 1, 3, None).await;
+        let consensus = md.consensus.as_ref().unwrap();
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let (margin_op, inputs) = fill_backup_to_the_margin_after_a_merge(&md, &jobs).await;
+        let input_ids: BTreeSet<u64> = inputs.iter().map(|segment| segment.id).collect();
+        let input_files = listed_file_names(&inputs);
+
+        md.on_replicate(job_prepare(&md, margin_op)).await;
+
+        assert_eq!(
+            LAST_COMPLETED_CHECKPOINT.get(),
+            Some((CheckpointOrigin::Inline, CheckpointTrimmer::Margin))
+        );
+        assert!(jobs.borrow().is_empty());
+        assert!(
+            coordinator.merge_result.borrow().is_none(),
+            "the margin checkpoint adopts the merge"
+        );
+        assert_eq!(
+            *coordinator.leftover_segments.borrow(),
+            input_ids,
+            "the margin checkpoint must leave the merge inputs to the next job"
+        );
+        assert!(
+            input_files.is_subset(&segment_file_names(&root)),
+            "the margin checkpoint removed a merge input under the journal gate"
+        );
+
+        let job_op = coordinator.superblock_checkpoint_op.get() + JOB_TRIGGER_OP;
+        for op in margin_op + 1..=job_op {
+            md.on_replicate(job_prepare(&md, op)).await;
+        }
+        for op in consensus.commit_min() + 1..=job_op {
+            consensus.advance_commit_max(op);
+            md.commit_journal().await;
+        }
+        assert_eq!(
+            await_jobs(&jobs).await,
+            1,
+            "a job must start off the margin"
+        );
+
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        assert!(
+            input_files.is_disjoint(&segment_file_names(&root)),
+            "the next job must remove the merge inputs"
+        );
+        assert_snapshot_holds_live_state(&md);
+    }
+
+    /// Without a job spawner the margin is the only path, so nothing else
+    /// would remove the files before the next boot.
+    #[compio::test]
+    async fn given_no_job_spawner_when_a_margin_checkpoint_adopts_a_merge_should_remove_the_merge_inputs()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 1, 3, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let (margin_op, inputs) = fill_backup_to_the_margin_after_a_merge(&md, &jobs).await;
+        md.set_checkpoint_spawner(None);
+
+        md.on_replicate(job_prepare(&md, margin_op)).await;
+
+        assert_eq!(
+            LAST_COMPLETED_CHECKPOINT.get(),
+            Some((CheckpointOrigin::Inline, CheckpointTrimmer::Margin))
+        );
+        assert!(
+            coordinator.merge_result.borrow().is_none(),
+            "the margin checkpoint adopts the merge"
+        );
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert!(
+            inputs.iter().all(|input| !listed.contains(input)),
+            "the root must list the outputs in place of the inputs"
+        );
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(&listed),
+            "the only checkpoint path must leave no file that the root does not list"
+        );
+    }
+
+    /// The retry of a failed write needs the space of its files, on a full
+    /// disk too, so their removal does not wait for a job.
+    #[compio::test]
+    async fn given_a_job_spawner_when_the_write_of_a_margin_checkpoint_fails_should_remove_its_files()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 1, 3, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let (margin_op, _) = fill_backup_to_the_margin_after_a_merge(&md, &jobs).await;
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        let reference = coordinator.last_checkpoint();
+        STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+            boundary: CheckpointBoundary::Written,
+            files_before: 0,
+        }));
+
+        md.on_replicate(job_prepare(&md, margin_op)).await;
+
+        assert!(
+            STOP_SEGMENT_WRITE_AFTER.get().is_none(),
+            "the segment write of the margin checkpoint must reach its boundary"
+        );
+        assert!(jobs.borrow().is_empty());
+        assert_eq!(coordinator.last_checkpoint(), reference);
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), listed);
+        assert!(
+            coordinator.merge_result.borrow().is_none(),
+            "the failed write makes the merge that it adopted void"
+        );
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(&listed),
+            "a failed margin write must leave no file that the root does not list"
+        );
+    }
+
     #[compio::test]
     async fn given_two_completed_jobs_when_logging_should_carry_the_sizes_of_what_each_wrote() {
         let dir = tempfile::tempdir().unwrap();
@@ -13452,10 +13618,8 @@ mod tests {
             .unwrap()
             .restore_commit_state(SEGMENTED_CHECKPOINT_OP, SEGMENTED_CHECKPOINT_OP);
         source.seed_checkpoint_ref(
-            SEGMENTED_CHECKPOINT_OP,
+            &snapshot_listing(&checkpoint.segments),
             checkpoint.root_checksum,
-            &checkpoint.segments,
-            SegmentCounts::default(),
         );
         source
     }
@@ -13698,12 +13862,7 @@ mod tests {
                 .collect()
         };
 
-        source.seed_checkpoint_ref(
-            SEGMENTED_CHECKPOINT_OP,
-            0,
-            &listed(LISTED_AT_LIMIT + 1),
-            SegmentCounts::default(),
-        );
+        source.seed_checkpoint_ref(&snapshot_listing(&listed(LISTED_AT_LIMIT + 1)), 0);
         let refused = source.state_transfer_offer().await;
 
         assert!(
@@ -13717,12 +13876,7 @@ mod tests {
             refused.err()
         );
 
-        source.seed_checkpoint_ref(
-            SEGMENTED_CHECKPOINT_OP,
-            0,
-            &listed(LISTED_AT_LIMIT),
-            SegmentCounts::default(),
-        );
+        source.seed_checkpoint_ref(&snapshot_listing(&listed(LISTED_AT_LIMIT)), 0);
         let at_limit = source.state_transfer_offer().await;
 
         assert!(
@@ -21876,7 +22030,7 @@ mod tests {
                 metadata.change_log.snapshot(),
             )
             .unwrap();
-        let persisted = coordinator.persist_capture(capture).await;
+        let persisted = coordinator.persist_capture(capture, false).await;
 
         assert!(matches!(persisted, Err(SnapshotError::InvalidState(_))));
         assert!(!coordinator.snapshot_path().exists());

@@ -78,7 +78,7 @@ use message_bus::replica::handshake::{CompatibleRelease, ReplicaHandshakeCtx};
 use message_bus::transports::tls::install_default_crypto_provider;
 use message_bus::{IggyMessageBus, MessageBus, ReplicaOwnerTable};
 use metadata::change_log::{ChangeLogCapacities, MetadataChangeLog};
-use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
+use metadata::impls::metadata::StreamsFrontend;
 use metadata::impls::recovery::recover;
 use metadata::{AppliedFrontier, ReplicaIdentity};
 use server_common::Message;
@@ -789,7 +789,7 @@ async fn shard_main(
         journal_for_metadata,
         snapshot_for_metadata,
         superblock_for_metadata,
-        checkpoint_seed,
+        snapshot_checksum,
         recovered_client_table,
     ) = if let Some(owner) = owner_state {
         // `recover()` already opened the superblock, read `recovered_state`, and
@@ -804,11 +804,11 @@ async fn shard_main(
             Some(owner.journal),
             owner.snapshot,
             Some(superblock),
-            owner.snapshot_checkpoint,
+            owner.snapshot_checkpoint.1,
             Some(owner.client_table),
         )
     } else {
-        (None, None, None, None, (0, 0), None)
+        (None, None, None, None, 0, None)
     };
     let metadata = ServerMetadata::new(
         metadata_consensus,
@@ -848,21 +848,13 @@ async fn shard_main(
     }
     // Seed the coordinator's last-checkpoint pairing so the first post-boot
     // view-change superblock write records the real (checkpoint_op, checksum)
-    // instead of (0, 0). No-op on peer shards, which have no coordinator.
+    // instead of (0, 0). Peer shards and a node without a checkpoint hold no
+    // snapshot, and a new coordinator already records no checkpoint.
     // The seed takes the segment files that the recovered root lists, so the
     // first root that drops one removes its file.
-    metadata.seed_checkpoint_ref(
-        checkpoint_seed.0,
-        checkpoint_seed.1,
-        metadata
-            .snapshot
-            .as_ref()
-            .map_or_default(IggySnapshot::segments),
-        metadata
-            .snapshot
-            .as_ref()
-            .map_or_default(IggySnapshot::segment_counts),
-    );
+    if let Some(snapshot) = metadata.snapshot.as_ref() {
+        metadata.seed_checkpoint_ref(snapshot, snapshot_checksum);
+    }
     // Keep the forced-checkpoint margin >= the configured prepare-queue
     // depth: ops already pipelined while a checkpoint runs append into that
     // margin (config validation keeps journal_slots >= 4x this).
