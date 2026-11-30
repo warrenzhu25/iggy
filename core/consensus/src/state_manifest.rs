@@ -189,6 +189,26 @@ pub const STATE_MANIFEST_ENTRY_LEN: u8 = 25;
 /// guard, not a target.
 pub const STATE_MANIFEST_ENTRIES_MAX: u32 = 1 << 16;
 
+/// Most bytes of one artifact that a metadata plane receiver takes.
+///
+/// The receiver reserves the buffer of an artifact from the length in the
+/// manifest, so a corrupt length field must not OOM the shard. Far above any
+/// real metadata snapshot or client table.
+///
+/// A receiver ignores a manifest past this limit or past
+/// [`METADATA_MANIFEST_TOTAL_LEN_MAX`], so a sender refuses to offer one.
+pub const METADATA_ARTIFACT_LEN_MAX: u64 = 1 << 30;
+
+/// Most bytes across the WHOLE manifest that a metadata plane receiver takes.
+///
+/// The per-artifact limit alone does not bound the total:
+/// [`STATE_MANIFEST_ENTRIES_MAX`] allows 65k entries, and the receiver
+/// reserves its buffers eagerly, so per-artifact limits would still admit a
+/// 64 TiB reservation and abort the process. The manifest checksum only
+/// proves it arrived intact, not that the peer computed it sanely, so this
+/// bounds what a receiver is willing to reserve.
+pub const METADATA_MANIFEST_TOTAL_LEN_MAX: u64 = 4 << 30;
+
 /// Encode a manifest.
 ///
 /// Layout (little-endian): `magic(4) count(u32) entry_len(u8)` then per

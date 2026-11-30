@@ -156,6 +156,11 @@ const OFFER_FIXED_ARTIFACTS: usize = 2;
 const OFFER_SEGMENTS_MAX: usize =
     consensus::state_manifest::STATE_MANIFEST_ENTRIES_MAX as usize - OFFER_FIXED_ARTIFACTS;
 
+/// The refusal of a state transfer offer whose artifacts hold more bytes than
+/// [`consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX`].
+const OFFER_BYTES_PAST_LIMIT: &str =
+    "a state transfer offer holds more bytes than a receiver takes";
+
 /// A checkpoint job starts once `slot_count / CHECKPOINT_JOB_TRIGGER_DIVISOR`
 /// ops committed above the checkpoint the superblock pairs: half the WAL, so the
 /// job ends long before appends reach the forced-checkpoint margin.
@@ -3956,6 +3961,35 @@ const fn verified_artifact(
     }
 }
 
+/// Refuses `bytes` of a state transfer offer above `limit` with `refusal`, and
+/// logs one error line.
+///
+/// Every receiver ignores a manifest past its limits, so such an offer costs
+/// its reads and its memory and no replica takes it. Its files are sound, so
+/// this is not a file that does not read: the next checkpoint builds on the
+/// listed files as before.
+fn refuse_bytes_past_receiver_limit(
+    replica_id: u8,
+    bytes: u64,
+    limit: u64,
+    refusal: &'static str,
+) -> Result<(), StateTransferUnavailable> {
+    if bytes <= limit {
+        return Ok(());
+    }
+    let error = SnapshotError::InvalidState(refusal);
+    error!(
+        target: "iggy.metadata.diag",
+        plane = "metadata",
+        replica_id,
+        bytes,
+        limit,
+        %error,
+        "a state transfer offer is larger than a receiver takes, so it was refused"
+    );
+    Err(StateTransferUnavailable::SnapshotUnreadable(error))
+}
+
 /// Why this replica cannot serve a state transfer right now.
 ///
 /// Named rather than folded into `None` so the refusal the requester sees is
@@ -4071,6 +4105,13 @@ where
     /// checkpoint writes every stream to new files. So does a list
     /// longer than a state manifest holds, before any file is read.
     ///
+    /// A list with a file or a sum of files past what a receiver takes
+    /// refuses the offer before any file is read too, and so does an offer
+    /// whose artifacts sum past that limit once it is built. The limits are
+    /// [`consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX`] and
+    /// [`consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX`]. Such a
+    /// refusal leaves the list as it is: the next checkpoint builds on it.
+    ///
     /// The snapshot may be stale, which costs nothing: the receiver
     /// journal-repairs `(snapshot_seq, commit_max]` afterwards through the
     /// existing repair machinery. The table is encoded live at this instant;
@@ -4100,7 +4141,7 @@ where
     ///
     /// # Errors
     /// [`StateTransferUnavailable`] naming why this replica cannot serve.
-    #[allow(clippy::future_not_send)]
+    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub async fn state_transfer_offer(
         &self,
     ) -> Result<Rc<StateTransferOffer>, StateTransferUnavailable> {
@@ -4137,6 +4178,26 @@ where
                 ),
             ));
         }
+        // Ahead of every read: a list past a receiver limit would be read
+        // and cached whole for an offer that no replica takes.
+        let (largest_listed, listed_bytes) = segments
+            .iter()
+            .map(|segment| segment.len.saturating_sub(SNAPSHOT_TRAILER_LEN as u64))
+            .fold((0u64, 0u64), |(largest, total), payload_len| {
+                (largest.max(payload_len), total.saturating_add(payload_len))
+            });
+        refuse_bytes_past_receiver_limit(
+            consensus.replica(),
+            largest_listed,
+            consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX,
+            "a root lists a segment file larger than a state transfer receiver takes",
+        )?;
+        refuse_bytes_past_receiver_limit(
+            consensus.replica(),
+            listed_bytes,
+            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX,
+            OFFER_BYTES_PAST_LIMIT,
+        )?;
         let read = coordinator.io.read(&path).await;
         // A move of the generation is checked after every await and ahead of
         // what the await returned: a file that a checkpoint removed must read
@@ -4214,6 +4275,15 @@ where
                 .chain(segment_artifacts)
                 .collect(),
         });
+        // The listed files passed this limit ahead of their reads. A receiver
+        // counts the root and the client table too, and only here are their
+        // lengths known.
+        refuse_bytes_past_receiver_limit(
+            consensus.replica(),
+            offer.total_len(),
+            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX,
+            OFFER_BYTES_PAST_LIMIT,
+        )?;
         *self.transfer_offer_cache.borrow_mut() = Some(Rc::clone(&offer));
         let mut served = self.served_offers.borrow_mut();
         served.retain(|offer| offer.strong_count() > 0);
@@ -14102,6 +14172,144 @@ mod tests {
             ),
             "a list at the limit was refused as too long"
         );
+    }
+
+    /// The most payload bytes of one artifact that a receiver takes.
+    const ARTIFACT_PAYLOAD_MAX: u64 = consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX;
+    /// Payloads at the artifact limit that add up to the total limit.
+    const PAYLOADS_AT_BOTH_LIMITS: [u64; 4] = [ARTIFACT_PAYLOAD_MAX; 4];
+    const LISTED_FILE_TOO_LARGE: &str =
+        "a root lists a segment file larger than a state transfer receiver takes";
+    const OFFER_TOO_LARGE: &str = "a state transfer offer holds more bytes than a receiver takes";
+
+    /// What `source` offers once its reference lists one made-up file for each
+    /// of `payload_lens`. No such file is on disk.
+    #[allow(clippy::future_not_send)]
+    async fn offer_of_listed_payloads(
+        source: &ConsensusMetadata,
+        payload_lens: &[u64],
+    ) -> Result<Rc<StateTransferOffer>, StateTransferUnavailable> {
+        let listed: Vec<SegmentRef> = payload_lens
+            .iter()
+            .zip(0..)
+            .map(|(payload_len, id)| SegmentRef {
+                id,
+                run: 0,
+                len: payload_len + SNAPSHOT_TRAILER_LEN as u64,
+                checksum: 0,
+            })
+            .collect();
+        source.seed_checkpoint_ref(&snapshot_listing(&listed), 0);
+        source.state_transfer_offer().await
+    }
+
+    /// Fails unless `offered` is the size refusal `expected` of `source`, with
+    /// no offer cached and no listed file recorded as one that does not read.
+    #[track_caller]
+    fn assert_refused_for_its_size(
+        source: &ConsensusMetadata,
+        offered: &Result<Rc<StateTransferOffer>, StateTransferUnavailable>,
+        expected: &str,
+    ) {
+        assert!(
+            matches!(
+                offered,
+                Err(StateTransferUnavailable::SnapshotUnreadable(
+                    SnapshotError::InvalidState(refusal)
+                )) if *refusal == expected
+            ),
+            "{:?}",
+            offered.as_ref().err()
+        );
+        assert!(source.transfer_offer_cache.borrow().is_none());
+        assert!(
+            !source
+                .coordinator
+                .as_ref()
+                .unwrap()
+                .listed_segment_unreadable
+                .get(),
+            "a size refusal recorded a listed file as one that does not read"
+        );
+    }
+
+    /// No file of the reference is on disk, the root too, so the refusal of a
+    /// list that holds too many bytes comes ahead of every read. A list at
+    /// both limits passes on to the read of the root.
+    #[compio::test]
+    async fn given_listed_bytes_past_the_total_limit_when_offering_should_refuse_before_any_read() {
+        let checkpoint = SegmentedCheckpoint::without_root();
+        let source = segmented_source(&checkpoint);
+        assert_eq!(
+            PAYLOADS_AT_BOTH_LIMITS.iter().sum::<u64>(),
+            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX
+        );
+        let past_the_total = [PAYLOADS_AT_BOTH_LIMITS.as_slice(), &[1]].concat();
+
+        let refused = offer_of_listed_payloads(&source, &past_the_total).await;
+
+        assert_refused_for_its_size(&source, &refused, OFFER_TOO_LARGE);
+
+        let at_both_limits = offer_of_listed_payloads(&source, &PAYLOADS_AT_BOTH_LIMITS).await;
+
+        assert!(
+            matches!(at_both_limits, Err(StateTransferUnavailable::NoSnapshot)),
+            "a list at both limits must reach the read of the root: {:?}",
+            at_both_limits.err()
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_listed_file_past_the_artifact_limit_when_offering_should_refuse_before_any_read()
+     {
+        let checkpoint = SegmentedCheckpoint::without_root();
+        let source = segmented_source(&checkpoint);
+
+        let refused = offer_of_listed_payloads(&source, &[ARTIFACT_PAYLOAD_MAX + 1]).await;
+
+        assert_refused_for_its_size(&source, &refused, LISTED_FILE_TOO_LARGE);
+    }
+
+    /// A size refusal is no file that does not read: the listed files are
+    /// sound, so the next checkpoint builds on them.
+    #[compio::test]
+    async fn given_an_offer_refused_for_its_size_when_checkpointing_next_should_list_the_old_files_then_the_new_one()
+     {
+        const NEXT_OP: u64 = THREE_RUNS_OP + 1;
+        let (_directory, replica) = offering_replica();
+        let coordinator = replica.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &replica.mux_stm;
+        let listed = checkpoint_three_runs(&replica).await;
+        replica
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(THREE_RUNS_OP, THREE_RUNS_OP);
+        // No test can write a file above the artifact limit, so the reference
+        // lists one as that long.
+        coordinator.checkpoint_segments.borrow_mut()[0].len =
+            ARTIFACT_PAYLOAD_MAX + 1 + SNAPSHOT_TRAILER_LEN as u64;
+
+        let refused = replica.state_transfer_offer().await;
+
+        assert_refused_for_its_size(&replica, &refused, LISTED_FILE_TOO_LARGE);
+        // The check after each root loads every listed file, so the reference
+        // lists the files of the disk again.
+        coordinator
+            .checkpoint_segments
+            .borrow_mut()
+            .clone_from(&listed);
+        commit_stream(mux, NEXT_OP, "after-the-refusal");
+        checkpoint_at(&replica, NEXT_OP).await.unwrap();
+        let (next_root, _) = IggySnapshot::load(&root).unwrap();
+        let next = next_root.segments();
+        assert_eq!(
+            (next.get(..listed.len()), next.len()),
+            (Some(listed.as_slice()), listed.len() + 1),
+            "(the files that the root lists first, the count of files that it lists)"
+        );
+        assert_root_loads_the_state(&root, mux, next);
     }
 
     #[compio::test]
