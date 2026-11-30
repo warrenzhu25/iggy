@@ -96,17 +96,24 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// has a default that could stand in for the real value.
 ///
 /// Version 22: `StreamsSnapshot` gained `segments`, the segment files that
-/// hold the streams. A root lists its streams inline or in segment files,
-/// never both. No default stands in for the list, and a format 21 snapshot is
-/// refused.
+/// hold the streams, as a trailing, defaulted field. A root lists its streams
+/// inline or in segment files, never both. A format 21 snapshot has no list,
+/// so it reads as a root with every stream inline.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 22;
 
 /// Oldest format version [`MetadataSnapshot::decode`] still reads.
 ///
-/// Version 22 lets the streams section list the segment files that hold the
-/// streams. That list ends the section, and no default stands in for it, so
-/// no older format is readable.
-pub const MIN_READABLE_SNAPSHOT_FORMAT_VERSION: u32 = 22;
+/// Version 21 carries the access revision every credential check compares and
+/// the token each session was opened with. An older snapshot has neither, so
+/// it could only restore accounts and sessions that no credential proves, and
+/// is refused.
+///
+/// A node keeps a format 21 root until its first checkpoint above the op of
+/// that root. A state transfer ships such a root as it is, and the receiver
+/// writes the bytes that it received. So a node of this build can hold one
+/// at any time: raise this minimum only together with the storage format
+/// marker of the server.
+pub const MIN_READABLE_SNAPSHOT_FORMAT_VERSION: u32 = 21;
 
 /// The release that wrote a snapshot: the packed `iggy_binary_protocol` semver of
 /// this build. [`iggy_binary_protocol::ProtocolVersion`] documents the packing and
@@ -1079,7 +1086,7 @@ macro_rules! impl_fill_restore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::stm::consumer_group::ConsumerGroupSnapshot;
     use crate::stm::lifecycle::LifecycleIntent;
@@ -1859,83 +1866,115 @@ mod tests {
         }
     }
 
-    #[test]
-    fn given_a_format_twenty_one_snapshot_when_decoding_should_refuse_it_by_version() {
+    /// The format whose streams section ends ahead of the segment list.
+    pub const FORMAT_TWENTY_ONE: u32 = 21;
+
+    /// `snapshot` as a format 21 build encoded it, stamped `version`. The
+    /// streams section is the five elements of that format: it has no
+    /// segment list, not an empty one.
+    pub fn encode_as_format_twenty_one(snapshot: &MetadataSnapshot, version: u32) -> Vec<u8> {
         #[derive(Serialize)]
-        struct FormatTwentyOneStreams {
-            items: Vec<(usize, StreamSnapshot)>,
+        struct FormatTwentyOneStreams<'a> {
+            items: &'a [(usize, StreamSnapshot)],
             revision: u64,
             namespace_revision: u64,
-            lifecycle_intents: BTreeMap<u64, LifecycleIntent>,
-            retired_origins: BTreeMap<String, RetiredOrigin>,
+            lifecycle_intents: &'a BTreeMap<u64, LifecycleIntent>,
+            retired_origins: &'a BTreeMap<String, RetiredOrigin>,
         }
         #[derive(Serialize)]
-        struct FormatTwentyOneSnapshot {
+        struct FormatTwentyOneSnapshot<'a> {
             version: u32,
             created_at: u64,
             sequence_number: u64,
-            users: Option<UsersSnapshot>,
-            streams: Option<FormatTwentyOneStreams>,
-            client_table: Option<consensus::ClientTableSnapshot>,
-            change_log: ChangeLogSnapshot,
+            users: &'a Option<UsersSnapshot>,
+            streams: Option<FormatTwentyOneStreams<'a>>,
+            client_table: &'a Option<consensus::ClientTableSnapshot>,
+            change_log: &'a ChangeLogSnapshot,
             writer_release: u32,
         }
-        const PREVIOUS_FORMAT: u32 = 21;
-        let stamped = |version| {
-            rmp_serde::to_vec(&FormatTwentyOneSnapshot {
-                version,
-                created_at: 0,
-                sequence_number: 9,
-                users: None,
-                streams: Some(FormatTwentyOneStreams {
-                    items: vec![inline_stream()],
-                    revision: 0,
-                    namespace_revision: 0,
-                    lifecycle_intents: BTreeMap::new(),
-                    retired_origins: BTreeMap::new(),
-                }),
-                client_table: None,
-                change_log: ChangeLogSnapshot::default(),
-                writer_release: SNAPSHOT_WRITER_RELEASE,
-            })
-            .unwrap()
-        };
+        let streams = snapshot.streams.as_ref().map(|streams| {
+            assert!(
+                streams.segments.is_empty(),
+                "format 21 holds every stream inline"
+            );
+            FormatTwentyOneStreams {
+                items: &streams.items,
+                revision: streams.revision,
+                namespace_revision: streams.namespace_revision,
+                lifecycle_intents: &streams.lifecycle_intents,
+                retired_origins: &streams.retired_origins,
+            }
+        });
+        rmp_serde::to_vec(&FormatTwentyOneSnapshot {
+            version,
+            created_at: snapshot.created_at,
+            sequence_number: snapshot.sequence_number,
+            users: &snapshot.users,
+            streams,
+            client_table: &snapshot.client_table,
+            change_log: &snapshot.change_log,
+            writer_release: snapshot.writer_release,
+        })
+        .unwrap()
+    }
 
-        for decode in [MetadataSnapshot::decode, MetadataSnapshot::decode_root] {
-            let refused = decode(&stamped(PREVIOUS_FORMAT));
-            assert!(
-                matches!(
-                    refused,
-                    Err(SnapshotError::UnsupportedFormatVersion {
-                        found: PREVIOUS_FORMAT,
-                        expected: SNAPSHOT_FORMAT_VERSION
-                    })
-                ),
-                "{refused:?}"
+    #[test]
+    fn given_a_format_twenty_one_snapshot_when_decoding_should_read_its_streams_inline() {
+        /// An empty msgpack array, which is what this build writes for the
+        /// segment list of an inline root.
+        const EMPTY_LIST_BYTES: usize = 1;
+        let mut inline = MetadataSnapshot::new(9);
+        inline.streams = Some(streams_section(vec![inline_stream()], Vec::new()));
+
+        // A root stamped with the format of this build and no list reads as an
+        // inline root too. This build never writes one.
+        for version in [FORMAT_TWENTY_ONE, SNAPSHOT_FORMAT_VERSION] {
+            inline.version = version;
+            let as_this_build_writes_it = inline.encode().unwrap();
+            let encoded = encode_as_format_twenty_one(&inline, version);
+            assert_eq!(
+                encoded.len() + EMPTY_LIST_BYTES,
+                as_this_build_writes_it.len(),
+                "the image must end its streams section ahead of the list"
             );
-            let without_list = decode(&stamped(SNAPSHOT_FORMAT_VERSION));
-            assert!(
-                matches!(without_list, Err(SnapshotError::Deserialize(_))),
-                "no default may stand in for the segment list: {without_list:?}"
-            );
+
+            for decode in [MetadataSnapshot::decode, MetadataSnapshot::decode_root] {
+                let decoded = decode(&encoded)
+                    .unwrap_or_else(|refused| panic!("stamped {version}: {refused:?}"));
+                assert_eq!(decoded.version, version);
+                let streams = decoded.streams.as_ref().unwrap();
+                assert_eq!(streams.items.len(), 1);
+                assert_eq!(streams.segments, []);
+                assert_eq!(decoded.encode().unwrap(), as_this_build_writes_it);
+            }
         }
     }
 
     #[test]
-    fn decode_refuses_any_other_format_version() {
-        // Newer and older alike: there is no accepted window, so both directions are
-        // the same refusal. Version 0 is what a zeroed or absent stamp reads as.
-        for forged in [SNAPSHOT_FORMAT_VERSION + 1, 0] {
+    fn decode_refuses_any_format_version_outside_the_readable_window() {
+        // The stamps that this build reads, as literals: a change of either
+        // bound must be a decision, not a side effect.
+        const READABLE: std::ops::RangeInclusive<u32> = 21..=22;
+        // Version 0 is what a zeroed or absent stamp reads as.
+        for stamp in [0, 20, 21, 22, 23] {
             let mut snapshot = MetadataSnapshot::new(9);
-            snapshot.version = forged;
+            snapshot.version = stamp;
             let encoded = snapshot.encode().unwrap();
 
             match MetadataSnapshot::decode(&encoded) {
+                Ok(decoded) => {
+                    assert!(READABLE.contains(&stamp), "read a snapshot stamped {stamp}");
+                    assert_eq!(decoded.version, stamp);
+                }
                 Err(SnapshotError::UnsupportedFormatVersion { found, expected }) => {
-                    assert_eq!(found, forged);
+                    assert!(
+                        !READABLE.contains(&stamp),
+                        "refused a snapshot stamped {stamp}"
+                    );
+                    assert_eq!(found, stamp);
                     assert_eq!(expected, SNAPSHOT_FORMAT_VERSION);
                 }
-                other => panic!("expected an unsupported-version refusal, got {other:?}"),
+                other => panic!("stamped {stamp}: {other:?}"),
             }
         }
     }

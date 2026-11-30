@@ -8552,7 +8552,8 @@ mod tests {
         create_stream, create_topic, delete_stream, encode_files, every_stream, one_record,
     };
     use crate::stm::segment::{FULL_MERGE_ENTRY_RATIO, segment_entries};
-    use crate::stm::snapshot::RestoreSnapshot;
+    use crate::stm::snapshot::tests::{FORMAT_TWENTY_ONE, encode_as_format_twenty_one};
+    use crate::stm::snapshot::{RestoreSnapshot, SNAPSHOT_FORMAT_VERSION, peek_format_version};
     use crate::stm::stream::tests::populated_catalog;
     use crate::stm::stream::{Streams, StreamsInner};
     use crate::stm::user::{PAT_TOKEN_HASH_BYTES, Users, UsersInner};
@@ -9874,22 +9875,12 @@ mod tests {
         /// pairing.
         #[allow(clippy::future_not_send)]
         async fn pair(&self, checkpoint_op: u64, checkpoint_checksum: u128) {
-            let consensus = VsrConsensus::new(
-                SEGMENTED_REPLICA.cluster,
-                SEGMENTED_REPLICA.replica_id,
-                SEGMENTED_REPLICA.replica_count,
-                server_common::sharding::METADATA_GROUP,
-                NoopBus,
-                LocalPipeline::new(),
-            );
-            consensus.init();
-            let state = consensus.vsr_state(checkpoint_op, checkpoint_checksum);
-            PingPongSuperblock::open(self.root_path().parent().unwrap())
-                .await
-                .unwrap()
-                .write(&state.to_bytes())
-                .await
-                .unwrap();
+            write_checkpoint_pair(
+                self.root_path().parent().unwrap(),
+                checkpoint_op,
+                checkpoint_checksum,
+            )
+            .await;
         }
 
         /// The metadata of a replica that booted from the root: the state of
@@ -9915,6 +9906,32 @@ mod tests {
             let recovered = recover_checkpoint(self.directory.path()).await.unwrap();
             assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(state));
         }
+    }
+
+    /// Writes the superblock of [`SEGMENTED_REPLICA`] in `metadata_dir` with
+    /// this checkpoint pairing.
+    #[allow(clippy::future_not_send)]
+    async fn write_checkpoint_pair(
+        metadata_dir: &Path,
+        checkpoint_op: u64,
+        checkpoint_checksum: u128,
+    ) {
+        let consensus = VsrConsensus::new(
+            SEGMENTED_REPLICA.cluster,
+            SEGMENTED_REPLICA.replica_id,
+            SEGMENTED_REPLICA.replica_count,
+            server_common::sharding::METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        let state = consensus.vsr_state(checkpoint_op, checkpoint_checksum);
+        PingPongSuperblock::open(metadata_dir)
+            .await
+            .unwrap()
+            .write(&state.to_bytes())
+            .await
+            .unwrap();
     }
 
     type SegmentedMetadata = IggyMetadata<(), (), (), TestMux>;
@@ -11185,6 +11202,166 @@ mod tests {
             state_bytes(&recovered.mux_stm),
             state_bytes(&metadata.mux_stm)
         );
+    }
+
+    /// The root file of a format 21 build that holds the catalog of
+    /// [`commit_catalog`] at `op`: the payload in the shape of that format,
+    /// then its trailer. The encoder of this build writes no such payload.
+    fn format_twenty_one_root(op: u64) -> Vec<u8> {
+        let state = TestMux::default();
+        commit_catalog(&state);
+        let mut snapshot = IggySnapshot::create(&state, op, 1).unwrap();
+        snapshot.snapshot_mut().client_table =
+            Some(ClientTable::new(CLIENTS_TABLE_MAX).to_snapshot());
+        let mut file = encode_as_format_twenty_one(snapshot.snapshot(), FORMAT_TWENTY_ONE);
+        let trailer = snapshot_trailer(checkpoint_checksum(&file));
+        file.extend_from_slice(&trailer);
+        file
+    }
+
+    /// Fails unless `root` is a root of the format of this build that lists
+    /// `segments` and holds no stream inline, the files hold a record of
+    /// each stream of the catalog and of the one after it, and the root
+    /// loads to `state`.
+    fn assert_checkpoint_moved_the_catalog_to_segment_files(
+        root: &Path,
+        segments: &[SegmentRef],
+        state: &TestMux,
+    ) {
+        assert_eq!(
+            peek_format_version(&std::fs::read(root).unwrap()),
+            Some(SNAPSHOT_FORMAT_VERSION)
+        );
+        let on_disk = root_streams_on_disk(root);
+        assert_eq!(on_disk.items.len(), 0, "the root holds a stream inline");
+        assert_eq!(on_disk.segments, segments);
+        assert_eq!(
+            listed_entries(root, segments),
+            (0..=CATALOG_STREAMS.len())
+                .map(|stream_id| (stream_id, true))
+                .collect::<Vec<_>>(),
+            "the files must hold the streams of the format 21 root too"
+        );
+        assert_eq!(loaded_state_bytes(root), state_bytes(state));
+    }
+
+    #[compio::test]
+    async fn given_a_format_twenty_one_root_when_booting_and_checkpointing_should_write_every_stream_to_a_root_of_this_format()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
+        std::fs::create_dir(&metadata_dir).unwrap();
+        let root = metadata_dir.join(crate::impls::SNAPSHOT_FILE_NAME);
+        let image = format_twenty_one_root(CATALOG_OP);
+        let checksum = checkpoint_checksum(&image[..image.len() - SNAPSHOT_TRAILER_LEN]);
+        std::fs::write(&root, &image).unwrap();
+        write_checkpoint_pair(&metadata_dir, CATALOG_OP, checksum).await;
+
+        let (loaded, loaded_checksum) = IggySnapshot::load(&root).unwrap();
+        assert_eq!(loaded.snapshot().version, FORMAT_TWENTY_ONE);
+        assert_eq!(loaded_checksum, checksum);
+        assert_eq!(loaded.segments(), []);
+        assert_eq!(
+            loaded
+                .snapshot()
+                .streams
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .map(|(_, stream)| stream.name.as_str())
+                .collect::<Vec<_>>(),
+            CATALOG_STREAMS
+        );
+
+        let metadata = boot(directory.path()).await;
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        assert_eq!(
+            coordinator.last_checkpoint(),
+            (CATALOG_OP, checksum),
+            "the boot must pair the superblock with the bytes of the format 21 root"
+        );
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), []);
+        assert_eq!(
+            std::fs::read(&root).unwrap(),
+            image,
+            "a boot must leave the format 21 root as it is"
+        );
+        assert_eq!(segment_file_names(&root), BTreeSet::new());
+        commit_stream(&metadata.mux_stm, CATALOG_OP + 1, "fifth");
+
+        checkpoint_at(&metadata, CATALOG_OP + 1).await.unwrap();
+
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        assert_checkpoint_moved_the_catalog_to_segment_files(&root, &segments, &metadata.mux_stm);
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(recovered.snapshot_checkpoint.0, CATALOG_OP + 1);
+        assert_eq!(
+            state_bytes(&recovered.mux_stm),
+            state_bytes(&metadata.mux_stm)
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_source_on_a_format_twenty_one_root_when_a_receiver_installs_and_checkpoints_should_write_a_root_of_this_format()
+     {
+        const SOURCE_OP: u64 = SEGMENTED_CHECKPOINT_OP;
+        const RECEIVER_CHECKPOINT: u64 = SOURCE_OP + 1;
+        let image = format_twenty_one_root(SOURCE_OP);
+        let payload = &image[..image.len() - SNAPSHOT_TRAILER_LEN];
+        let (_source_directory, source) = offering_replica();
+        let source_root = source.coordinator.as_ref().unwrap().snapshot_path();
+        std::fs::write(&source_root, &image).unwrap();
+        commit_catalog(&source.mux_stm);
+        assert_eq!(
+            loaded_state_bytes(&source_root),
+            state_bytes(&source.mux_stm),
+            "the source must hold the state of its root"
+        );
+        seed_checkpoint_ref_from_disk(&source);
+        source
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(SOURCE_OP, SOURCE_OP);
+
+        let offer = source.state_transfer_offer().await.unwrap();
+
+        assert_eq!(offer.snapshot_seq, SOURCE_OP);
+        assert_eq!(
+            offer.len(),
+            FIRST_SEGMENT_ARTIFACT,
+            "an inline root ships no segment file"
+        );
+        let (snapshot_entry, snapshot) = &offer.artifacts[SNAPSHOT_ARTIFACT];
+        assert_eq!(
+            **snapshot, *payload,
+            "the offer must ship the format 21 root as it is on disk"
+        );
+        assert_eq!(
+            u128::from(snapshot_entry.checksum),
+            checkpoint_checksum(payload)
+        );
+        let receiver_directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(receiver_directory.path(), true).await;
+
+        install_offer(&receiver, &offer).await.unwrap();
+
+        assert_eq!(state_bytes(&receiver.mux_stm), state_bytes(&source.mux_stm));
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        assert_eq!(
+            std::fs::read(&root).unwrap(),
+            image,
+            "the receiver must write the bytes that it received"
+        );
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), []);
+        commit_stream(&receiver.mux_stm, RECEIVER_CHECKPOINT, "fifth");
+
+        checkpoint_at(&receiver, RECEIVER_CHECKPOINT).await.unwrap();
+
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        assert_checkpoint_moved_the_catalog_to_segment_files(&root, &segments, &receiver.mux_stm);
     }
 
     #[compio::test]

@@ -4774,6 +4774,10 @@ pub struct StreamsSnapshot {
     pub retired_origins: BTreeMap<String, RetiredOrigin>,
     /// The segment files that hold the streams, oldest first. The streams
     /// are in `items` or in these files, never in both.
+    ///
+    /// `#[serde(default)]` because a format 21 section ends ahead of this
+    /// list. Its streams are in `items`, which is what an empty list says.
+    #[serde(default)]
     pub segments: Vec<SegmentRef>,
 }
 
