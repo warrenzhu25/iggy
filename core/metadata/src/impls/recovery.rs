@@ -19,9 +19,11 @@ use crate::change_log::{
     ChangeLogCapacities, ChangeLogError, MetadataChangeLog, change_actor, session_closed,
     session_registered, session_revoked,
 };
-use crate::impls::metadata::{IggySnapshot, Revocation};
+use crate::impls::metadata::{IggySnapshot, Revocation, temporary_path};
 use crate::stm::authz::{GatedApply, reject_stale_session};
-use crate::stm::segment::{SEGMENT_FILE_PREFIX, SegmentRef};
+use crate::stm::segment::{
+    SEGMENT_FILE_PREFIX, SEGMENT_ID_HEX_DIGITS, SEGMENT_ID_RADIX, SegmentRef, segment_file_name,
+};
 use crate::stm::snapshot::{MetadataSnapshot, RestoreSnapshot, Snapshot, SnapshotError};
 use crate::stm::{ApplyContext, StateMachine};
 use ahash::AHashSet;
@@ -456,7 +458,10 @@ where
     let snapshot_path = metadata_dir.join("snapshot.bin");
     // The checksum is over the bytes on disk, so the pairing cross-check below holds
     // across a schema change: see `IggySnapshot::load`.
-    let (snapshot, snapshot_checksum) = if snapshot_path.exists() {
+    //
+    // A lookup that fails must not read as "no snapshot": the removal below
+    // would then take the segment files that the snapshot on disk lists.
+    let (snapshot, snapshot_checksum) = if snapshot_path.try_exists()? {
         let (snapshot, checksum) = IggySnapshot::load(&snapshot_path)?;
         (Some(snapshot), checksum)
     } else {
@@ -979,13 +984,14 @@ fn verify_checkpoint_pairing(
     Ok(())
 }
 
-/// Remove each file in `metadata_dir` with the segment prefix that `listed`
-/// does not name.
+/// Remove each file in `metadata_dir` that a segment write created and that
+/// `listed` does not name.
 ///
 /// Such a file is a segment file that no root lists, or the temporary file of
-/// a segment write that did not end. `listed` is the list of the root that
-/// boot loaded and trusts, empty without a root. A file that cannot be removed
-/// stays for the next boot.
+/// a segment write that did not end. Any other name stays, also one with the
+/// segment prefix. `listed` is the list of the root that boot loaded and
+/// trusts, empty without a root. A file that cannot be removed stays for the
+/// next boot.
 ///
 /// # Errors
 /// [`std::io::Error`] if the directory cannot be persisted or read. Nothing is
@@ -1001,21 +1007,41 @@ pub fn remove_unlisted_segment_files(
     let listed: AHashSet<String> = listed.iter().map(SegmentRef::file_name).collect();
     for entry in std::fs::read_dir(metadata_dir)? {
         let name = entry?.file_name();
-        if !name
-            .as_encoded_bytes()
-            .starts_with(SEGMENT_FILE_PREFIX.as_bytes())
-            || name.to_str().is_some_and(|name| listed.contains(name))
-        {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_segment_write_file_name(name) || listed.contains(name) {
             continue;
         }
         let path = metadata_dir.join(name);
-        if let Err(error) = std::fs::remove_file(&path) {
-            tracing::warn!(path = %path.display(), %error, "an unlisted segment file was not removed");
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "an unlisted segment file was removed");
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "an unlisted segment file was not removed");
+            }
         }
     }
     // No second directory sync: a power loss can bring back a removed file, and
     // the next boot removes it again.
     Ok(())
+}
+
+/// Whether `name` is the name of a segment file or of the temporary file of
+/// its write, the two names that a segment write creates.
+fn is_segment_write_file_name(name: &str) -> bool {
+    let Some(id) = name
+        .strip_prefix(SEGMENT_FILE_PREFIX)
+        .and_then(|rest| rest.get(..SEGMENT_ID_HEX_DIGITS))
+        .and_then(|digits| u64::from_str_radix(digits, SEGMENT_ID_RADIX).ok())
+    else {
+        return false;
+    };
+    // `from_str_radix` also takes a sign and upper case, which a segment
+    // write never puts in a name.
+    let segment = segment_file_name(id);
+    name == segment || temporary_path(Path::new(&segment)).as_os_str() == name
 }
 
 #[cfg(test)]

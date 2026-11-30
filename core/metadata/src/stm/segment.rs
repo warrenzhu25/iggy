@@ -45,7 +45,9 @@ use std::sync::Arc;
 pub(crate) const SEGMENT_FILE_PREFIX: &str = "streams-";
 const SEGMENT_FILE_EXTENSION: &str = ".seg";
 /// The hex digits of a segment id in a file name, as many as a `u64` has.
-const SEGMENT_ID_HEX_DIGITS: usize = 2 * size_of::<u64>();
+pub(crate) const SEGMENT_ID_HEX_DIGITS: usize = 2 * size_of::<u64>();
+/// The radix of those digits: [`segment_file_name`] writes the id with `x`.
+pub(crate) const SEGMENT_ID_RADIX: u32 = 16;
 /// The bytes of the `index_len` field.
 const INDEX_LEN_BYTES: usize = size_of::<u64>();
 /// The record length that the index holds for a removed stream. No record is

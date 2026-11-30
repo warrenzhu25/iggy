@@ -732,7 +732,7 @@ fn persist_failure(stage: PersistStage) -> impl FnOnce(io::Error) -> SnapshotErr
 }
 
 /// The file that [`write_snapshot_file`] writes ahead of its rename to `path`.
-fn temporary_path(path: &Path) -> PathBuf {
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     path.with_extension("bin.tmp")
 }
 
@@ -8322,8 +8322,10 @@ mod tests {
     use server_common::iobuf::Frozen;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsStr;
     use std::io::Write;
     use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
     use std::rc::Rc;
     use std::sync::mpsc;
     use std::thread;
@@ -10191,6 +10193,69 @@ mod tests {
                     assert_eq!(left.get(name), Some(bytes), "{name} changed or is gone");
                 }
             }
+        }
+    }
+
+    /// A root that is there and cannot be looked up is not a missing root.
+    #[compio::test]
+    async fn given_a_root_lookup_that_fails_when_recovering_should_stop_the_boot_and_remove_no_file()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
+        std::fs::create_dir(&metadata_dir).unwrap();
+        let root = metadata_dir.join(crate::impls::SNAPSHOT_FILE_NAME);
+        // A link to itself: the lookup fails, and not as a missing file does.
+        std::os::unix::fs::symlink(&root, &root).unwrap();
+        let segment = metadata_dir.join(segment_file_name(FIRST_SEGMENT_ID));
+        std::fs::write(&segment, b"segment").unwrap();
+
+        let refused = recover_checkpoint(directory.path()).await;
+
+        assert!(segment.exists(), "the boot removed a segment file");
+        assert!(
+            matches!(refused, Err(RecoveryError::Io(_))),
+            "{:?}",
+            refused.err()
+        );
+    }
+
+    #[compio::test]
+    async fn given_other_files_with_the_segment_prefix_when_recovering_should_remove_only_the_unlisted_segment_files()
+     {
+        /// Names with the segment prefix that no segment write creates: two
+        /// operator files, an id in upper case, an id with a sign, and a name
+        /// that is not UTF-8.
+        const OTHER_NAMES: [&[u8]; 5] = [
+            b"streams-archive.tar",
+            b"streams-0000000000000001.seg.bak",
+            b"streams-00000000000000AB.seg",
+            b"streams-+00000000000000a.seg",
+            b"streams-\xff.seg",
+        ];
+        let checkpoint = SegmentedCheckpoint::write().await;
+        checkpoint
+            .pair(SEGMENTED_CHECKPOINT_OP, checkpoint.root_checksum)
+            .await;
+        let metadata_dir = checkpoint.root_path().parent().unwrap().to_path_buf();
+        let unlisted = checkpoint.write_unlisted_files();
+        let others = OTHER_NAMES.map(|name| metadata_dir.join(OsStr::from_bytes(name)));
+        for path in &others {
+            std::fs::write(path, b"other").unwrap();
+        }
+
+        recover_checkpoint(checkpoint.directory.path())
+            .await
+            .unwrap();
+
+        let gone: Vec<&PathBuf> = others.iter().filter(|path| !path.exists()).collect();
+        assert!(gone.is_empty(), "the boot removed {gone:?}");
+        assert_eq!(
+            checkpoint.segment_ids_on_disk(),
+            checkpoint.segment_ids(),
+            "a listed segment file is gone"
+        );
+        for name in &unlisted {
+            assert!(!metadata_dir.join(name).exists(), "{name} is left");
         }
     }
 

@@ -104,15 +104,23 @@ pub const SIM_INBOX_CAPACITY: usize = 8192;
 ///
 /// A file that exists but does not load panics rather than reading as `None`:
 /// production refuses boot on a torn snapshot, and booting empty instead would turn
-/// a storage fault into the silent state loss this path exists to prevent.
+/// a storage fault into the silent state loss this path exists to prevent. A
+/// lookup that fails panics for the same reason.
 ///
 /// # Panics
-/// If `snapshot.bin` exists but cannot be read or decoded.
+/// If the lookup of `snapshot.bin` fails, or if it exists but cannot be read or
+/// decoded.
 fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u128)> {
     let path = data_dir
         .join(metadata::impls::METADATA_DIR)
         .join(metadata::impls::SNAPSHOT_FILE_NAME);
-    if !path.exists() {
+    let exists = path.try_exists().unwrap_or_else(|error| {
+        panic!(
+            "metadata checkpoint at {} cannot be looked up: {error}",
+            path.display(),
+        )
+    });
+    if !exists {
         return None;
     }
     let loaded = IggySnapshot::load(&path).unwrap_or_else(|error| {
