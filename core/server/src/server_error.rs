@@ -35,13 +35,15 @@ pub enum ServerError {
     #[error(
         "storage at {path} does not match this build's storage format: found marker {}, this build expects {}; startup refused without modifying data. No in-place upgrade is supported",
         StorageMarkerText(.found.as_deref()),
-        StorageMarkerText(Some(crate::boot::STORAGE_FORMAT))
+        StorageMarkerText(Some(*.expected))
     )]
     UnsupportedStorage {
         path: PathBuf,
         /// The first bytes of the marker file. `None` for a directory that
         /// holds files and no marker file.
         found: Option<Vec<u8>>,
+        /// The marker of this build.
+        expected: &'static [u8],
     },
     #[error("cannot validate or publish the storage format at {path}: {source}")]
     StorageFormatIo {

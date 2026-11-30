@@ -228,6 +228,7 @@ fn validate_storage_format(system_path: &Path) -> Result<StorageFormatMarker, Se
                 Err(ServerError::UnsupportedStorage {
                     path,
                     found: Some(found),
+                    expected: STORAGE_FORMAT,
                 })
             }
         }
@@ -253,6 +254,7 @@ fn validate_storage_format(system_path: &Path) -> Result<StorageFormatMarker, Se
                         return Err(ServerError::UnsupportedStorage {
                             path: system_path.to_owned(),
                             found: None,
+                            expected: STORAGE_FORMAT,
                         });
                     }
                 }
