@@ -25,7 +25,7 @@ import {
   FetchProgressUncertainError, LaneBlockedError, NotConnectedError, OperationNotRetainedError,
   OperationUncertainError, PARTITION_LANE_BLOCKED, ReadError, ResponseError,
   type ClusterMetadata, type ConsumerGroup, type ConsumerMessage, type Message, type OptionSpec,
-  type ParsedOptions, type PolledBatch, type Stream, type Topic, type User, type UserPermissions
+  type ParsedOptions, type PolledBatch, type Stream, type StreamDetails, type Topic, type User, type UserPermissions
 } from './iggy.js';
 
 /** The answer to a request: exactly one of a result, an SDK error, an unsupported call and a failure. */
@@ -105,12 +105,9 @@ export const streamView = (stream: Stream) => ({
   options: optionsView(stream.options, stream.derivedOptions)
 });
 
-// The SDK reads a stream without its topics and a group without its members.
-// An empty count says that the list is empty. Any other list stays out, so
-// the orchestrator reports it missing.
-export const streamDetailsView = (stream: Stream) => ({
+export const streamDetailsView = (stream: StreamDetails) => ({
   ...streamView(stream),
-  ...(stream.topicsCount === 0 ? { topics: [] } : {})
+  topics: stream.topics.map(topicView)
 });
 
 export const topicView = (topic: Topic) => ({
@@ -135,6 +132,9 @@ export const topicDetailsView = (topic: Topic) => ({
   }))
 });
 
+// The SDK reads a group without its members. An empty count says that the
+// list is empty. Any other list stays out, so the orchestrator reports it
+// missing.
 export const groupView = (group: ConsumerGroup) => ({
   id: group.id,
   name: group.name,
