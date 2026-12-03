@@ -177,7 +177,7 @@ Json Agent::CreateClient(const Json &request) {
     config.auto_login_kind = ffi::AutoLoginKind::Disabled;
     const auto client =
         std::make_shared<ClientEntity>(Sdk([&](ffi::ErrorInfo &) { return ffi::new_connection(std::move(config)); }));
-    Sdk([&](ffi::ErrorInfo &) { client->Handle().connect(); });
+    Sdk([&](ffi::ErrorInfo &info) { client->Handle().connect(info); });
     if (login != nullptr) {
         Sdk([&](ffi::ErrorInfo &info) { return client->Handle().login_user(username, password, info); });
     }
@@ -303,7 +303,7 @@ void Agent::Close(const std::string &entity) {
         CloseQuietly(entity, [&](ffi::ErrorInfo &info) { reader->handle->close(info); });
     }
     if (client) {
-        CloseQuietly(entity, [&](ffi::ErrorInfo &) { client->Handle().shutdown(); });
+        CloseQuietly(entity, [&](ffi::ErrorInfo &info) { client->Handle().shutdown(info); });
     }
 }
 
