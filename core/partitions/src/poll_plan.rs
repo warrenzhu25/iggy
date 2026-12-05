@@ -24,8 +24,8 @@
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndexCache};
 use crate::iggy_index_reader::IggyIndexReader;
 use crate::journal::{
-    MessageLookup, SPARSE_CHUNK_PIN_DIVISOR, push_selected_batch_fragments, select_batch_slice,
-    unpin_sparse_source,
+    MessageLookup, SPARSE_CHUNK_PIN_DIVISOR, SelectedBatchSlice, push_selected_batch_fragments,
+    select_batch_slice, unpin_sparse_source,
 };
 use crate::{Fragment, PollFragments, PollingConsumer};
 use compio::io::AsyncReadAtExt;
@@ -117,6 +117,216 @@ pub struct SealedSegmentReadState {
     /// others.
     /// Timestamp polls bypass it.
     pub(crate) offset_cursor: Cell<Option<SealedOffsetCursor>>,
+    /// Small bounded cache of recently verified on-disk batches for this
+    /// segment, avoiding repeated `io_uring` reads, xxHash verification, and
+    /// linear record scans across sequential or concurrent small polls.
+    pub(crate) verified_batches: RefCell<VerifiedBatchCache>,
+}
+
+const VERIFIED_BATCH_CACHE_SLOTS: usize = 4;
+const VERIFIED_BATCH_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug)]
+struct CachedVerifiedBatch {
+    position: u64,
+    total_size: usize,
+    base_offset: u64,
+    last_offset: u64,
+    base_timestamp: u64,
+    checksum_verified: bool,
+    bytes: Frozen<4096>,
+    contiguous_record_starts: Option<Vec<u32>>,
+}
+
+struct CachedBatchHit {
+    bytes: Frozen<4096>,
+    next_position: u64,
+    selection: Option<SelectedBatchSlice>,
+}
+
+#[derive(Debug, Default)]
+pub struct VerifiedBatchCache {
+    entries: Vec<CachedVerifiedBatch>,
+    total_bytes: usize,
+}
+
+impl VerifiedBatchCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn lookup(
+        &mut self,
+        walk_position: u64,
+        persisted: u64,
+        query: MessageLookup,
+        already_matched: u32,
+        require_checksum: bool,
+    ) -> Option<CachedBatchHit> {
+        let idx = self.entries.iter().rposition(|entry| {
+            let end_pos = entry.position.saturating_add(entry.total_size as u64);
+            if end_pos > persisted || (require_checksum && !entry.checksum_verified) {
+                return false;
+            }
+            match query {
+                MessageLookup::Offset { offset, .. } => {
+                    if already_matched == 0 {
+                        (entry.position >= walk_position
+                            && offset >= entry.base_offset
+                            && offset <= entry.last_offset)
+                            || entry.position == walk_position
+                    } else {
+                        entry.position == walk_position
+                    }
+                }
+                MessageLookup::Timestamp { .. } => entry.position == walk_position,
+            }
+        })?;
+
+        if idx + 1 < self.entries.len() {
+            let entry = self.entries.remove(idx);
+            self.entries.push(entry);
+        }
+        let entry = self.entries.last()?;
+        let selection = select_cached_batch_slice(entry, query, already_matched);
+        Some(CachedBatchHit {
+            bytes: entry.bytes.clone(),
+            next_position: entry.position.saturating_add(entry.total_size as u64),
+            selection,
+        })
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn insert(
+        &mut self,
+        position: u64,
+        chunk: &Frozen<4096>,
+        cursor: usize,
+        batch: &BatchRef<'_>,
+        checksum_verified: bool,
+    ) {
+        let total_size = batch.header.total_size();
+        let message_count = batch.message_count();
+        if message_count == 0 || total_size > VERIFIED_BATCH_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.position == position) {
+            if checksum_verified {
+                self.entries[pos].checksum_verified = true;
+            }
+            if pos + 1 < self.entries.len() {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            return;
+        }
+
+        let bytes = if chunk.len() > total_size.saturating_mul(2) {
+            let chunk_bytes: &[u8] = chunk;
+            Frozen::from(Owned::<4096>::copy_from_slice(
+                &chunk_bytes[cursor..cursor + total_size],
+            ))
+        } else {
+            chunk.slice(cursor..cursor + total_size)
+        };
+
+        let msg_count_usize = message_count as usize;
+        let mut starts = Vec::with_capacity(msg_count_usize + 1);
+        let mut contiguous = true;
+        for (idx, record) in batch.iter_with_offsets().enumerate() {
+            if record.message.header.offset_delta as usize != idx {
+                contiguous = false;
+                break;
+            }
+            starts.push(record.start as u32);
+        }
+        let contiguous_record_starts = if contiguous && starts.len() == msg_count_usize {
+            starts.push(batch.blob().len() as u32);
+            Some(starts)
+        } else {
+            None
+        };
+
+        let base_offset = batch.header.base_offset;
+        let last_offset = base_offset.saturating_add(u64::from(message_count - 1));
+        while !self.entries.is_empty()
+            && (self.entries.len() >= VERIFIED_BATCH_CACHE_SLOTS
+                || self.total_bytes.saturating_add(total_size) > VERIFIED_BATCH_CACHE_MAX_BYTES)
+        {
+            let evicted = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.total_size);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(total_size);
+        self.entries.push(CachedVerifiedBatch {
+            position,
+            total_size,
+            base_offset,
+            last_offset,
+            base_timestamp: batch.header.base_timestamp,
+            checksum_verified,
+            bytes,
+            contiguous_record_starts,
+        });
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn select_cached_batch_slice(
+    entry: &CachedVerifiedBatch,
+    query: MessageLookup,
+    already_matched: u32,
+) -> Option<SelectedBatchSlice> {
+    let remaining = query.count().saturating_sub(already_matched);
+    if remaining == 0 {
+        return None;
+    }
+    if let Some(starts) = &entry.contiguous_record_starts {
+        let message_count = starts.len().saturating_sub(1);
+        if message_count == 0 {
+            return None;
+        }
+        let ceiling = query.ceiling();
+        if entry.base_offset > ceiling {
+            return None;
+        }
+        let first_idx = match query {
+            MessageLookup::Offset { offset, .. } => {
+                if offset > entry.last_offset {
+                    return None;
+                }
+                usize::try_from(offset.saturating_sub(entry.base_offset)).unwrap_or(message_count)
+            }
+            MessageLookup::Timestamp { timestamp, .. } => {
+                if entry.base_timestamp < timestamp {
+                    return None;
+                }
+                0
+            }
+        };
+        if first_idx >= message_count {
+            return None;
+        }
+        let max_by_ceiling =
+            usize::try_from(ceiling.saturating_sub(entry.base_offset).saturating_add(1))
+                .unwrap_or(message_count)
+                .min(message_count);
+        let available = max_by_ceiling.saturating_sub(first_idx);
+        if available == 0 {
+            return None;
+        }
+        let take = (remaining as usize).min(available);
+        return Some(SelectedBatchSlice {
+            start: starts[first_idx] as usize,
+            end: starts[first_idx + take] as usize,
+            matched_messages: take as u32,
+            last_matching_offset: entry
+                .base_offset
+                .saturating_add((first_idx + take - 1) as u64),
+        });
+    }
+    let batch = batch::decode_batch_slice_with(&entry.bytes, BatchIntegrity::LayoutOnly).ok()?;
+    select_batch_slice(&batch, query, already_matched)
 }
 
 /// See [`SealedSegmentReadState::offset_cursor`].
@@ -895,15 +1105,9 @@ impl DiskReadPlan {
                 continue;
             }
             let path = format!("{partition_dir}/{:0>20}.log", segment.start_offset);
-            let Some(file) = self.resolve_segment_file(segment, &path).await else {
-                // Open exhausted retries: the segment may hold present-but-
-                // unreadable data. Stop here rather than walking past it.
-                fault = Some(DiskFault::Retryable);
-                break;
-            };
 
             match self
-                .walk_segment(&file, query, count, persisted, &mut walk)
+                .walk_segment(segment, &path, query, count, persisted, &mut walk)
                 .await
             {
                 SegmentWalk::Done => walk.position = 0,
@@ -955,10 +1159,11 @@ impl DiskReadPlan {
     /// so narrowing it to a `usize` cannot truncate. The chunk itself is not
     /// bounded by `DISK_POLL_CHUNK_MAX`: a batch wider than the ceiling grows
     /// past it below.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     async fn walk_segment(
         &self,
-        file: &compio::fs::File,
+        segment: &DiskSegment,
+        path: &str,
         query: MessageLookup,
         count: u32,
         persisted: u64,
@@ -968,7 +1173,33 @@ impl DiskReadPlan {
         // The smallest read that holds the batch at the position, once a read
         // came back without a whole one.
         let mut whole_batch = 0;
+        let mut file: Option<compio::fs::File> = None;
+        let allow_cache_store = !segment.sealed || segment.read_state.tracked.get();
         while walk.matched < count && walk.position < persisted {
+            if let Some(hit) = segment.read_state.verified_batches.borrow_mut().lookup(
+                walk.position,
+                persisted,
+                query,
+                walk.matched,
+                self.validate_checksum,
+            ) {
+                if Self::apply_cached_batch_hit(&hit, walk) {
+                    return SegmentWalk::Limited;
+                }
+                whole_batch = 0;
+                chunk_len = self.next_chunk_len(walk, count);
+                continue;
+            }
+
+            let file_ref = if let Some(opened) = &file {
+                opened
+            } else {
+                let Some(opened) = self.resolve_segment_file(segment, path).await else {
+                    return SegmentWalk::Faulted(DiskFault::Retryable);
+                };
+                file.insert(opened)
+            };
+
             let mut len = (persisted - walk.position).min(chunk_len) as usize;
             // The batch that holds the first match is read whatever its width,
             // as the legacy poll does: refusing it would refuse the same offset
@@ -986,7 +1217,8 @@ impl DiskReadPlan {
                 }
                 len = len.min(room);
             }
-            let Some(chunk) = self.read_chunk_with_retry(file, len, walk).await else {
+            let chunk_start_pos = walk.position;
+            let Some(chunk) = self.read_chunk_with_retry(file_ref, len, walk).await else {
                 // Chunk read exhausted retries: same fail-closed reason as
                 // a failed open.
                 return SegmentWalk::Faulted(DiskFault::Retryable);
@@ -1009,6 +1241,8 @@ impl DiskReadPlan {
                     BatchIntegrity::LayoutOnly
                 },
                 self.namespace_raw,
+                allow_cache_store
+                    .then_some((&segment.read_state.verified_batches, chunk_start_pos)),
             );
             // Detached from the pump, so the ratio alone bounds the copy.
             unpin_sparse_source(
@@ -1068,6 +1302,56 @@ impl DiskReadPlan {
             walk.position += consumed as u64;
         }
         SegmentWalk::Done
+    }
+
+    /// Apply a verified batch cache hit to `walk`. Returns `true` when the byte
+    /// budget stops the walk (`SegmentWalk::Limited`).
+    fn apply_cached_batch_hit(hit: &CachedBatchHit, walk: &mut DiskWalk) -> bool {
+        if walk.matched > 0
+            && (walk.selected_bytes >= walk.max_selected_bytes
+                || walk.retained_bytes >= walk.max_bytes)
+        {
+            walk.limited = true;
+            return true;
+        }
+        if let Some(selection) = hit.selection
+            && let Ok(batch) =
+                batch::decode_batch_slice_with(&hit.bytes, BatchIntegrity::LayoutOnly)
+        {
+            let fragments_before = walk.fragments.len();
+            push_selected_batch_fragments(
+                &mut walk.fragments,
+                &mut walk.last_matching_offset,
+                &mut walk.matched,
+                &hit.bytes,
+                0,
+                &batch,
+                selection,
+            );
+            unpin_sparse_source(
+                &mut walk.fragments,
+                fragments_before,
+                &hit.bytes,
+                usize::MAX,
+            );
+            let added = &walk.fragments[fragments_before..];
+            walk.retained_bytes = walk
+                .retained_bytes
+                .saturating_add(charge_allocations(&mut walk.charged, added))
+                .saturating_add(added.len().saturating_mul(size_of::<crate::Fragment>() * 2));
+            walk.selected_bytes = walk
+                .selected_bytes
+                .saturating_add(added.iter().map(Fragment::len).sum());
+            if walk.matched > 0 && walk.retained_bytes > walk.max_bytes {
+                walk.limited = true;
+                return true;
+            }
+        }
+        if walk.matched > 0 {
+            walk.skipped = 0;
+        }
+        walk.position = hit.next_position;
+        false
     }
 
     /// Resolve the read-only descriptor for `segment`'s file. A hit clones the
@@ -1335,6 +1619,7 @@ fn walk_disk_chunk(
     last_matching_offset: &mut Option<u64>,
     integrity: BatchIntegrity,
     namespace_raw: u64,
+    cache_target: Option<(&RefCell<VerifiedBatchCache>, u64)>,
 ) -> ChunkWalk {
     let bytes: &[u8] = chunk;
     let mut cursor = 0usize;
@@ -1382,8 +1667,20 @@ fn walk_disk_chunk(
             }
         };
         let total_size = batch.header.total_size();
+        let selection = select_batch_slice(&batch, query, *matched);
+        if let Some((cache, chunk_start_pos)) = cache_target
+            && selection.is_some()
+        {
+            cache.borrow_mut().insert(
+                chunk_start_pos.saturating_add(cursor as u64),
+                chunk,
+                cursor,
+                &batch,
+                matches!(integrity, BatchIntegrity::Verify),
+            );
+        }
 
-        if let Some(selection) = select_batch_slice(&batch, query, *matched) {
+        if let Some(selection) = selection {
             // On disk a batch is the bare `[256B header][blob]`, so the batch
             // base is the chunk cursor (no preceding prepare header).
             push_selected_batch_fragments(
@@ -1655,26 +1952,30 @@ mod tests {
         for offset in 0..BATCH_COUNT {
             records.extend_from_slice(&disk_batch(128 << 10, u64::from(offset)));
         }
-        let mut file = compio::fs::File::create(directory.path().join("batches.log"))
-            .await
-            .unwrap();
+        let path = directory.path().join("batches.log");
+        let mut file = compio::fs::File::create(&path).await.unwrap();
         let (written, _) = file.write_all_at(records, 0).await.into();
         written.unwrap();
-        let file = compio::fs::File::open(directory.path().join("batches.log"))
-            .await
-            .unwrap();
+        let persisted = length as u64 * u64::from(BATCH_COUNT);
+        let segment = DiskSegment {
+            start_offset: 0,
+            persisted,
+            read_state: SealedSegmentHandle::default(),
+            sealed: true,
+        };
         let plan = sizing_plan(Some(1), 0);
         let mut walk = DiskWalk::starting_at(0, 0);
         assert!(matches!(
             plan.walk_segment(
-                &file,
+                &segment,
+                path.to_str().unwrap(),
                 MessageLookup::Offset {
                     offset: 0,
                     count: BATCH_COUNT,
                     ceiling: u64::MAX
                 },
                 BATCH_COUNT,
-                length as u64 * u64::from(BATCH_COUNT),
+                persisted,
                 &mut walk
             )
             .await,
@@ -1711,11 +2012,17 @@ mod tests {
             for (index, records) in segments.into_iter().enumerate() {
                 let path = directory.path().join(format!("{index}.log"));
                 std::fs::write(&path, &records).unwrap();
-                let file = compio::fs::File::open(path).await.unwrap();
+                let segment = DiskSegment {
+                    start_offset: 0,
+                    persisted: records.len() as u64,
+                    read_state: SealedSegmentHandle::default(),
+                    sealed: true,
+                };
                 walk.position = 0;
                 assert!(matches!(
                     plan.walk_segment(
-                        &file,
+                        &segment,
+                        path.to_str().unwrap(),
                         MessageLookup::Offset {
                             offset: 0,
                             count: 2,
@@ -2010,12 +2317,24 @@ mod tests {
         let bytes = disk_batch(2 << 20, 0);
         let path = directory.path().join("batch.log");
         std::fs::write(&path, &bytes).unwrap();
-        let file = compio::fs::File::open(path).await.unwrap();
+        let segment = DiskSegment {
+            start_offset: 0,
+            persisted: bytes.len() as u64,
+            read_state: SealedSegmentHandle::default(),
+            sealed: true,
+        };
         let plan = sizing_plan(Some(1), 0);
         let mut walk = DiskWalk::starting_at(0, 0);
         walk.max_bytes = 1 << 20;
-        plan.walk_segment(&file, offset_query(0), 1, bytes.len() as u64, &mut walk)
-            .await;
+        plan.walk_segment(
+            &segment,
+            path.to_str().unwrap(),
+            offset_query(0),
+            1,
+            bytes.len() as u64,
+            &mut walk,
+        )
+        .await;
         assert_eq!(walk.matched, 1);
         assert_eq!(walk.last_matching_offset, Some(0));
         assert_eq!(
@@ -2347,5 +2666,187 @@ mod tests {
             .map(|fragment| fragment.as_slice().to_vec())
             .collect();
         assert_eq!(kept, selection);
+    }
+
+    fn multi_message_disk_batch(base_offset: u64, message_count: usize) -> Vec<u8> {
+        let mut messages = IggyMessages::with_capacity(message_count);
+        for index in 0..message_count {
+            let payload = format!("msg-{base_offset}-{index}");
+            messages.push(IggyMessage {
+                header: IggyMessageHeader {
+                    payload_length: u32::try_from(payload.len()).unwrap(),
+                    ..Default::default()
+                },
+                payload: Bytes::from(payload),
+                user_headers: None,
+            });
+        }
+        let mut batch =
+            SendMessagesOwned::from_messages(IggyNamespace::new(1, 1, 0), &messages).unwrap();
+        batch.header.base_offset = base_offset;
+        batch.header.batch_checksum = batch.header.checksum_for_blob(&batch.blob);
+        let mut bytes = vec![0; batch.header.total_size()];
+        batch.header.encode_into(&mut bytes);
+        bytes[BATCH_HEADER_SIZE..].copy_from_slice(&batch.blob);
+        bytes
+    }
+
+    #[compio::test]
+    async fn verified_batch_cache_serves_subsequent_polls_without_re_reading_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = multi_message_disk_batch(100, 10);
+        let path = directory.path().join("00000000000000000100.log");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let read_state = SealedSegmentHandle::default();
+        read_state.tracked.set(true);
+        let segment = DiskSegment {
+            start_offset: 100,
+            persisted: bytes.len() as u64,
+            read_state: Rc::clone(&read_state),
+            sealed: true,
+        };
+        let mut plan = sizing_plan(Some(64), bytes.len() as u64);
+        plan.validate_checksum = true;
+
+        // First poll misses the cache, reads from disk, verifies checksum, and populates cache.
+        let mut first_walk = DiskWalk::starting_at(0, 0);
+        let status = plan
+            .walk_segment(
+                &segment,
+                path.to_str().unwrap(),
+                MessageLookup::Offset {
+                    offset: 100,
+                    count: 1,
+                    ceiling: 109,
+                },
+                1,
+                bytes.len() as u64,
+                &mut first_walk,
+            )
+            .await;
+        assert!(matches!(status, SegmentWalk::Done));
+        assert_eq!(first_walk.matched, 1);
+        assert_eq!(first_walk.last_matching_offset, Some(100));
+
+        // Remove both the on-disk file and cached fd so any fallback disk read would fail.
+        *read_state.fd.borrow_mut() = None;
+        std::fs::remove_file(&path).unwrap();
+
+        // Subsequent polls into the same batch must hit the verified cache directly.
+        for (offset, count, expected_last) in [(101, 1, 101), (105, 3, 107), (109, 1, 109)] {
+            let mut walk = DiskWalk::starting_at(0, 0);
+            let status = plan
+                .walk_segment(
+                    &segment,
+                    path.to_str().unwrap(),
+                    MessageLookup::Offset {
+                        offset,
+                        count,
+                        ceiling: 109,
+                    },
+                    count,
+                    bytes.len() as u64,
+                    &mut walk,
+                )
+                .await;
+            assert!(matches!(status, SegmentWalk::Done));
+            assert_eq!(walk.matched, count);
+            assert_eq!(walk.last_matching_offset, Some(expected_last));
+            let decoded_bytes: Vec<u8> = walk
+                .fragments
+                .into_iter()
+                .flat_map(|fragment| fragment.into_frozen().to_vec())
+                .collect();
+            let decoded =
+                batch::decode_batch_slice_with(&decoded_bytes, BatchIntegrity::Verify).unwrap();
+            assert_eq!(decoded.message_count(), count);
+        }
+    }
+
+    #[compio::test]
+    async fn verified_batch_cache_rejects_unverified_entry_when_checksum_validation_is_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = multi_message_disk_batch(0, 4);
+        let path = directory.path().join("00000000000000000000.log");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let read_state = SealedSegmentHandle::default();
+        read_state.tracked.set(true);
+        let segment = DiskSegment {
+            start_offset: 0,
+            persisted: bytes.len() as u64,
+            read_state: Rc::clone(&read_state),
+            sealed: true,
+        };
+
+        // Populate cache without checksum verification.
+        let mut unverified_plan = sizing_plan(Some(64), bytes.len() as u64);
+        unverified_plan.validate_checksum = false;
+        let mut walk = DiskWalk::starting_at(0, 0);
+        unverified_plan
+            .walk_segment(
+                &segment,
+                path.to_str().unwrap(),
+                MessageLookup::Offset {
+                    offset: 0,
+                    count: 1,
+                    ceiling: 3,
+                },
+                1,
+                bytes.len() as u64,
+                &mut walk,
+            )
+            .await;
+        assert_eq!(read_state.verified_batches.borrow().entries.len(), 1);
+        assert!(!read_state.verified_batches.borrow().entries[0].checksum_verified);
+
+        // Corrupt the on-disk file and remove the cached fd: a checksum-validated poll must not
+        // trust the unverified cache entry and must fail closed when re-reading.
+        *read_state.fd.borrow_mut() = None;
+        let mut corrupted = bytes.clone();
+        *corrupted.last_mut().unwrap() ^= 0xFF;
+        std::fs::write(&path, &corrupted).unwrap();
+
+        let mut verified_plan = sizing_plan(Some(64), bytes.len() as u64);
+        verified_plan.validate_checksum = true;
+        let mut walk = DiskWalk::starting_at(0, 0);
+        let status = verified_plan
+            .walk_segment(
+                &segment,
+                path.to_str().unwrap(),
+                MessageLookup::Offset {
+                    offset: 1,
+                    count: 1,
+                    ceiling: 3,
+                },
+                1,
+                bytes.len() as u64,
+                &mut walk,
+            )
+            .await;
+        assert!(matches!(
+            status,
+            SegmentWalk::Faulted(DiskFault::Unreadable)
+        ));
+    }
+
+    #[test]
+    fn verified_batch_cache_bounds_slot_capacity_and_clears_on_invalidation() {
+        let mut cache = VerifiedBatchCache::default();
+        let mut pos = 0u64;
+        for index in 0..(VERIFIED_BATCH_CACHE_SLOTS + 3) {
+            let bytes = multi_message_disk_batch((index as u64) * 4, 4);
+            let frozen: Frozen<4096> = Owned::copy_from_slice(&bytes).into();
+            let batch = batch::decode_batch_slice_with(&frozen, BatchIntegrity::Verify).unwrap();
+            cache.insert(pos, &frozen, 0, &batch, true);
+            pos += bytes.len() as u64;
+        }
+        assert_eq!(cache.entries.len(), VERIFIED_BATCH_CACHE_SLOTS);
+        assert!(cache.total_bytes <= VERIFIED_BATCH_CACHE_MAX_BYTES);
+
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.total_bytes, 0);
     }
 }

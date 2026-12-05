@@ -284,6 +284,7 @@ where
             *handle.fd.borrow_mut() = None;
             *handle.index.borrow_mut() = None;
             handle.offset_cursor.set(None);
+            handle.verified_batches.borrow_mut().clear();
         }
         self.sealed_lru.clear();
     }
