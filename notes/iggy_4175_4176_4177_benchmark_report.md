@@ -2,8 +2,8 @@
 # Apache Iggy `#4175` / `#4176` / `#4177` Disk Polling Performance Benchmark Report
 
 > **环境 / Environment**: Native Linux 7.1.6 (x86_64, 64 cores), single shard (`IGGY_SHARDING_CPU_ALLOCATION=1`, `IGGY_SHARDING_PIN_CORES=true`, server on `taskset -c 0-3`, consumers on `4-19`, background 50 MB/s producer on `21-24`).
-> **基线 / Baseline**: `master` (`f9ba48a`) clean release binary.
-> **原型分支 / Prototype Branch**: [`warrenzhu25/iggy@exp/4175-4176-verified-batch-cache`](https://github.com/warrenzhu25/iggy/commit/a7be4e1)
+> **基线 / Baseline**: `master` (`f9ba48a`) clean release binary（`CARGO_PROFILE_RELEASE_LTO=false`，36 MiB，无 `poll_diagnostics` 埋点）.
+> **原型分支 / Prototype Branch**: [`warrenzhu25/iggy@exp/4175-4176-verified-batch-cache`](https://github.com/warrenzhu25/iggy/commit/7af8a7e)（与基线完全相同编译参数，36 MiB，无埋点）.
 
 ---
 
@@ -48,13 +48,15 @@ Reusing the existing same-thread `Rc<SealedSegmentReadState>` (bounded by `SEALE
 
 ---
 
-## 3. 实测配对基准数据 / Paired AB/BA Benchmark Results (`stock` vs `vbc`)
+## 3. 严格同源配对基准数据 / Exact Same-Flags Paired AB/BA Results (`master-exact` vs `vbc`)
 
-每组场景执行 4 组平衡 AB/BA 配对（共 16 组配对，每消费者 5,000 次 `count=1` 磁盘 poll，预加载 33 个 1,000-msg × 256B batch，写负载为 50 MB/s 并发写）：
+所有数据均使用**完全一致编译参数**构建的干净 release 二进制（36 MiB，无埋点）进行平衡 AB/BA 配对，全部消费者报告均校验收到精确消息数与字节数（零丢消息/零短读），服务端 RSS 内存稳定在 `84–101 MiB`：
 
-| 场景 / Workload | 吞吐 Throughput (`msg/s`) | p50 (µs) | p95 (µs) | p99 (µs) | p99.9 (µs) | 胜出配对 / Pairs |
+| 场景 / Workload | 吞吐 Throughput (`msg/s`) | p50 (µs) | p95 (µs) | p99 (µs) | p99.9 (µs) | 配对数 / Pairs |
 | --- | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`c1_with_writes`** | **+52.87%**<br/>`1,755.8 → 2,684.1`<br/>`CI [+49.12%, +56.43%]` | **-39.12%**<br/>`478.0 → 291.0`<br/>`CI [-40.04%, -38.20%]` | **-34.73%**<br/>`1,166.8 → 761.5` | **-15.15%**<br/>`3,141.0 → 2,665.0`<br/>`CI [-18.07%, -12.78%]` | **-15.60%**<br/>`7,018.2 → 5,923.2`<br/>`CI [-26.82%, -5.21%]` | **4 / 4** |
-| **`c8_no_writes`** | **+204.84% (3.05×)**<br/>`4,942.9 → 15,067.9`<br/>`CI [+197.73%, +211.90%]` | **-71.25%**<br/>`1,629.1 → 468.4`<br/>`CI [-71.64%, -70.83%]` | **-71.81%**<br/>`2,446.5 → 689.7` | **-40.60%**<br/>`3,416.1 → 2,029.1`<br/>`CI [-44.78%, -36.61%]` | **-15.08%**<br/>`10,449.5 → 8,873.3` | **4 / 4** |
-| **`c8_with_writes`** | **+152.66% (2.53×)**<br/>`3,924.4 → 9,915.4`<br/>`CI [+146.07%, +159.31%]` | **-66.21%**<br/>`2,018.6 → 682.0`<br/>`CI [-66.71%, -65.57%]` | **-54.91%**<br/>`3,094.4 → 1,395.2` | **-36.35%**<br/>`5,736.9 → 3,651.6`<br/>`CI [-40.10%, -31.50%]` | **-16.22%**<br/>`17,047.2 → 14,281.7`<br/>`CI [-19.38%, -13.33%]` | **4 / 4** |
-| **`c16_no_writes`** | **+244.63% (3.45×)**<br/>`4,822.6 → 16,619.9`<br/>`CI [+240.92%, +248.55%]` | **-74.09%**<br/>`3,328.2 → 862.2`<br/>`CI [-74.58%, -73.60%]` | **-71.12%**<br/>`5,251.2 → 1,516.5` | **-55.86%**<br/>`6,881.7 → 3,037.3`<br/>`CI [-59.44%, -52.02%]` | **-25.56%**<br/>`19,600.1 → 14,590.0`<br/>`CI [-30.07%, -19.35%]` | **4 / 4** |
+| **`c1_with_writes` (`count=1`, +50 MB/s 写)** | **+68.97%**<br/>`1,522.2 → 2,572.0`<br/>`CI [+58.23%, +80.69%]` | **-44.87%**<br/>`526.7 → 290.3`<br/>`CI [-45.40%, -44.28%]` | **-38.33%**<br/>`1,537.3 → 948.0` | **-28.76%**<br/>`4,025.7 → 2,868.0` | **-25.04%**<br/>`7,676.3 → 5,754.0` | **3 / 3** |
+| **`c8_with_writes` (`count=1`, +50 MB/s 写)** | **+156.01% (2.56×)**<br/>`3,610.0 → 9,242.0`<br/>`CI [+140.17%, +167.29%]` | **-67.87%**<br/>`2,190.3 → 703.8`<br/>`CI [-69.19%, -66.56%]` | **-49.75%**<br/>`3,565.2 → 1,791.5` | **-21.88%**<br/>`5,995.8 → 4,684.0` | **-16.12%**<br/>`17,159.1 → 14,393.3` | **3 / 3** |
+| **`c1_count100` (90% 命中, 2,000 次拉取)** | **+170.04% (2.70×)**<br/>`111.0k → 299.8k` | **-60.16%**<br/>`570.7 → 227.3` | — | **-47.00%**<br/>`4,924.3 → 2,610.0` | — | **3 / 3** |
+| **`c1_count1000` (0% 命中, 整批跳过缓存)** | `-5.94%`（160ms 短跑噪声，`[-18.5%, +24.2%]`） | `+7.27%`（4 组 2 胜 2 负：`+51.8% / +38.1% / -35.7% / -6.1%`） | — | `+13.03%` | — | 2 / 4（无缓存插入） |
+
+> 注：在 commit `7af8a7e` 中增加了 `sel.end < batch.blob().len()` 守卫，当单次 poll 已完整消费至 Batch 尾部时跳过缓存插入（零分配、零索引构建），并通过单元测试 `verified_batch_cache_skips_full_batch_selection` 验证。全部 24 个 `poll_plan`（含 `--all-features`）和 7 个 `log::tests` 单元测试与 `clippy --all-features --all-targets -D warnings` 均通过。
