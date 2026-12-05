@@ -1669,7 +1669,8 @@ fn walk_disk_chunk(
         let total_size = batch.header.total_size();
         let selection = select_batch_slice(&batch, query, *matched);
         if let Some((cache, chunk_start_pos)) = cache_target
-            && selection.is_some()
+            && let Some(sel) = &selection
+            && sel.end < batch.blob().len()
         {
             cache.borrow_mut().insert(
                 chunk_start_pos.saturating_add(cursor as u64),
@@ -2848,5 +2849,43 @@ mod tests {
         cache.clear();
         assert!(cache.entries.is_empty());
         assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[compio::test]
+    async fn verified_batch_cache_skips_full_batch_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = multi_message_disk_batch(0, 4);
+        let path = directory.path().join("00000000000000000000.log");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let read_state = SealedSegmentHandle::default();
+        read_state.tracked.set(true);
+        let segment = DiskSegment {
+            start_offset: 0,
+            persisted: bytes.len() as u64,
+            read_state: Rc::clone(&read_state),
+            sealed: true,
+        };
+        let mut plan = sizing_plan(Some(64), bytes.len() as u64);
+        plan.validate_checksum = true;
+
+        let mut walk = DiskWalk::starting_at(0, 0);
+        let status = plan
+            .walk_segment(
+                &segment,
+                path.to_str().unwrap(),
+                MessageLookup::Offset {
+                    offset: 0,
+                    count: 4,
+                    ceiling: 3,
+                },
+                4,
+                bytes.len() as u64,
+                &mut walk,
+            )
+            .await;
+        assert!(matches!(status, SegmentWalk::Done));
+        assert_eq!(walk.matched, 4);
+        assert!(read_state.verified_batches.borrow().entries.is_empty());
     }
 }
