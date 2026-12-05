@@ -37,6 +37,8 @@ use iggy_common::IggyError;
 use partitions::PollReadResult;
 use server_common::sharding::IggyNamespace;
 
+#[cfg(feature = "poll-diagnostics")]
+use super::PollStageDiag;
 use super::{PollAttachment, PollCompleted, PollTarget};
 use crate::coordinator::classify_try_send_err;
 use crate::metrics::{FrameDropMetrics, ShardMetrics, frame_drop_reason, frame_drop_variant};
@@ -91,6 +93,10 @@ impl PollCompletionLane {
             slot,
             namespace,
             target: PollTarget::Immediate { reply, attachment },
+            #[cfg(feature = "poll-diagnostics")]
+            dispatched_at: std::time::Instant::now(),
+            #[cfg(feature = "poll-diagnostics")]
+            read_started_at: None,
         })
     }
 
@@ -118,6 +124,10 @@ impl PollCompletionLane {
                 request_id,
                 _reservation: reservation,
             },
+            #[cfg(feature = "poll-diagnostics")]
+            dispatched_at: std::time::Instant::now(),
+            #[cfg(feature = "poll-diagnostics")]
+            read_started_at: None,
         })
     }
 
@@ -149,7 +159,7 @@ impl PollCompletionLane {
         self.receiver.try_recv().map(QueuedCompletion::into_result)
     }
 
-    #[cfg(any(test, feature = "simulator"))]
+    #[cfg(any(test, feature = "simulator", feature = "poll-diagnostics"))]
     pub(crate) fn len(&self) -> usize {
         self.receiver.len()
     }
@@ -185,9 +195,18 @@ pub struct PollCompletionSender {
     slot: CompletionSlot,
     namespace: IggyNamespace,
     target: PollTarget,
+    #[cfg(feature = "poll-diagnostics")]
+    dispatched_at: std::time::Instant,
+    #[cfg(feature = "poll-diagnostics")]
+    read_started_at: Option<std::time::Instant>,
 }
 
 impl PollCompletionSender {
+    #[cfg(feature = "poll-diagnostics")]
+    pub(crate) const fn mark_read_started(&mut self, started: std::time::Instant) {
+        self.read_started_at = Some(started);
+    }
+
     /// Transfer the reservation into the completion queue without waiting.
     /// Must run on the owning shard, like admission and closure. A closed
     /// owner rejects the result and releases the reservation.
@@ -200,13 +219,25 @@ impl PollCompletionSender {
             );
             return;
         }
+        #[cfg(feature = "poll-diagnostics")]
+        let queued_at = std::time::Instant::now();
+        #[cfg(feature = "poll-diagnostics")]
+        let reserved = self.slot.state.reserved.load(Ordering::Relaxed);
+        #[cfg(feature = "poll-diagnostics")]
+        let queue_len = self.inbox.len();
         let completion = QueuedCompletion {
             result: Box::new(PollCompleted {
                 namespace: self.namespace,
                 result,
                 target: self.target,
                 #[cfg(feature = "poll-diagnostics")]
-                queued_at: Some(std::time::Instant::now()),
+                diag: Some(PollStageDiag {
+                    dispatched_at: self.dispatched_at,
+                    read_started_at: self.read_started_at.unwrap_or(self.dispatched_at),
+                    queued_at,
+                    reserved,
+                    queue_len,
+                }),
             }),
             slot: self.slot,
         };

@@ -91,15 +91,25 @@ impl ConsumerAttachment {
 /// Completion capacity is released on dequeue. Consumer offset capacity is
 /// reserved separately during owner acceptance; those guards stay in the
 /// owner's local request queue or replication state, outside this channel.
+#[cfg(feature = "poll-diagnostics")]
+#[derive(Clone, Copy)]
+pub struct PollStageDiag {
+    pub(crate) dispatched_at: std::time::Instant,
+    pub(crate) read_started_at: std::time::Instant,
+    pub(crate) queued_at: std::time::Instant,
+    pub(crate) reserved: usize,
+    pub(crate) queue_len: usize,
+}
+
 pub struct PollCompleted {
     /// Namespace whose current partition must validate the captured history.
     namespace: IggyNamespace,
     /// Snapshot facts that have not yet been accepted as consumer progress.
     result: PollReadResult,
     target: PollTarget,
-    /// Inbox enqueue time for disk diagnostics, or `None` for resident completion.
+    /// Stage timestamps and queue depth for disk diagnostics, or `None` for resident completion.
     #[cfg(feature = "poll-diagnostics")]
-    queued_at: Option<std::time::Instant>,
+    diag: Option<PollStageDiag>,
 }
 
 pub enum PollTarget {
@@ -315,7 +325,7 @@ where
                             result: plan.execute_resident(),
                             target: PollTarget::Immediate { reply, attachment },
                             #[cfg(feature = "poll-diagnostics")]
-                            queued_at: None,
+                            diag: None,
                         })
                         .await;
                         return;
@@ -521,19 +531,12 @@ where
             result,
             target,
             #[cfg(feature = "poll-diagnostics")]
-            queued_at,
+            diag,
         } = completion;
         #[cfg(feature = "poll-diagnostics")]
-        if let Some(queued_at) = queued_at {
-            tracing::debug!(
-                target: "iggy.shard.poll_diagnostics",
-                namespace_raw = namespace.inner(),
-                phase = "completion",
-                tier = "disk",
-                queue_wait_us = u64::try_from(queued_at.elapsed().as_micros()).unwrap_or(u64::MAX),
-                "partition poll completion"
-            );
-        }
+        let owner_accepted_at = std::time::Instant::now();
+        #[cfg(feature = "poll-diagnostics")]
+        let served_bytes = result.encoded_bytes();
         let (reply, attachment) = match target {
             PollTarget::Immediate { reply, attachment } => (reply, attachment),
             PollTarget::Deferred {
@@ -541,6 +544,10 @@ where
                 _reservation,
             } => {
                 self.on_deferred_poll_completed(request_id, result).await;
+                #[cfg(feature = "poll-diagnostics")]
+                if let Some(diag) = diag {
+                    emit_poll_stage_diag(namespace, diag, owner_accepted_at, served_bytes);
+                }
                 return;
             }
         };
@@ -589,6 +596,10 @@ where
         }
         self.accept_poll_result(namespace, result, reply, None)
             .await;
+        #[cfg(feature = "poll-diagnostics")]
+        if let Some(diag) = diag {
+            emit_poll_stage_diag(namespace, diag, owner_accepted_at, served_bytes);
+        }
     }
 
     #[allow(clippy::future_not_send)]
@@ -662,15 +673,72 @@ fn group_owner_rejection(
     ))
 }
 
+#[cfg(feature = "poll-diagnostics")]
+fn emit_poll_stage_diag(
+    namespace: IggyNamespace,
+    diag: PollStageDiag,
+    owner_accepted_at: std::time::Instant,
+    served_bytes: usize,
+) {
+    let reply_sent_at = std::time::Instant::now();
+    let spawn_wait_us = u64::try_from(
+        diag.read_started_at
+            .saturating_duration_since(diag.dispatched_at)
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX);
+    let read_io_us = u64::try_from(
+        diag.queued_at
+            .saturating_duration_since(diag.read_started_at)
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX);
+    let queue_wait_us = u64::try_from(
+        owner_accepted_at
+            .saturating_duration_since(diag.queued_at)
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX);
+    let accept_us = u64::try_from(
+        reply_sent_at
+            .saturating_duration_since(owner_accepted_at)
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX);
+    let total_us = u64::try_from(
+        reply_sent_at
+            .saturating_duration_since(diag.dispatched_at)
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX);
+    tracing::debug!(
+        target: "iggy.shard.poll_diagnostics",
+        namespace_raw = namespace.inner(),
+        phase = "completion",
+        tier = "disk",
+        spawn_wait_us,
+        read_io_us,
+        queue_wait_us,
+        accept_us,
+        total_us,
+        reserved = diag.reserved,
+        queue_len = diag.queue_len,
+        served_bytes,
+        "partition poll completion"
+    );
+}
+
 /// Read an owned snapshot without borrowing the partition or changing progress.
 /// The completion sender returns the result to the owner for acceptance.
 #[allow(clippy::future_not_send)]
 async fn read_poll(
     namespace: IggyNamespace,
     plan: PollPlan,
-    completion: completion::PollCompletionSender,
+    #[allow(unused_mut)] mut completion: completion::PollCompletionSender,
 ) {
     let poll_started = std::time::Instant::now();
+    #[cfg(feature = "poll-diagnostics")]
+    completion.mark_read_started(poll_started);
     let result = plan.execute().await;
     let elapsed = poll_started.elapsed();
     if elapsed > std::time::Duration::from_secs(1) {

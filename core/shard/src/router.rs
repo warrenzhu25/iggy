@@ -399,9 +399,15 @@ where
             // deterministic simulator cannot seed. The listed order is the
             // intended priority anyway: stop, then tick, redispatch, then
             // newly received frames.
+            #[cfg(feature = "poll-diagnostics")]
+            let select_started = std::time::Instant::now();
             futures::select_biased! {
                 _ = stop_signal.as_mut() => break,
                 () = consensus_tick.as_mut() => {
+                    #[cfg(feature = "poll-diagnostics")]
+                    Self::log_pump_stall("select_wait", select_started, self.poll_completions.len());
+                    #[cfg(feature = "poll-diagnostics")]
+                    let arm_started = std::time::Instant::now();
                     // Sharing the pump task keeps `tick_partitions` borrows
                     // safe, but a tick can wait for a main frame's processing
                     // (replication, journal fsync or rotation, and reply), plus
@@ -439,6 +445,8 @@ where
                     self.sweep_readiness_watches();
                     consensus_tick.set(rearm_tick());
                     self.process_loopback(&mut loopback_buf).await;
+                    #[cfg(feature = "poll-diagnostics")]
+                    Self::log_pump_stall("tick", arm_started, self.poll_completions.len());
                 }
                 () = deferred_deadline.as_mut() => {
                     armed_deadline = None;
@@ -447,6 +455,8 @@ where
                 frame = poll_fn(|_| {
                     self.pop_redispatched_frame().map_or(Poll::Pending, Poll::Ready)
                 }).fuse() => {
+                    #[cfg(feature = "poll-diagnostics")]
+                    let arm_started = std::time::Instant::now();
                     // One frame per select iteration. Ranking this arm above
                     // the inbox preserves park order without making a full
                     // queue stall ticks and commit broadcasts for other groups.
@@ -466,10 +476,14 @@ where
                         self.process_frame(reply).await;
                     }
                     self.process_one_poll_completion(&mut loopback_buf).await;
+                    #[cfg(feature = "poll-diagnostics")]
+                    Self::log_pump_stall("redispatch", arm_started, self.poll_completions.len());
                 }
                 frame = self.inbox.recv().fuse() => {
                     match frame {
                         Ok(frame) => {
+                            #[cfg(feature = "poll-diagnostics")]
+                            let arm_started = std::time::Instant::now();
                             if self.accept_frame_for_self(&frame) {
                                 self.process_frame(frame).await;
                                 self.process_loopback(&mut loopback_buf).await;
@@ -478,6 +492,8 @@ where
                                 // on the next pass, before this arm can run again.
                                 self.apply_reconcile_ops();
                             }
+                            #[cfg(feature = "poll-diagnostics")]
+                            Self::log_pump_stall("inbox", arm_started, self.poll_completions.len());
                             // Guaranteed reply-lane service: `select_biased!`
                             // polls the main lane first, so a saturated main
                             // lane would otherwise starve the reply arm below
@@ -502,25 +518,37 @@ where
                     // next main frame or tick.
                     match frame {
                         Ok(frame) => {
+                            #[cfg(feature = "poll-diagnostics")]
+                            let arm_started = std::time::Instant::now();
                             if self.accept_frame_for_self(&frame) {
                                 self.process_frame(frame).await;
                             }
+                            #[cfg(feature = "poll-diagnostics")]
+                            Self::log_pump_stall("reply_inbox", arm_started, self.poll_completions.len());
                             self.process_one_poll_completion(&mut loopback_buf).await;
                         }
                         Err(_) => break,
                     }
                 }
                 completion = self.partition_io.recv().fuse() => {
+                    #[cfg(feature = "poll-diagnostics")]
+                    let arm_started = std::time::Instant::now();
                     self.accept_partition_io_completion(completion);
+                    #[cfg(feature = "poll-diagnostics")]
+                    Self::log_pump_stall("partition_io", arm_started, self.poll_completions.len());
                     self.cooperate().await;
                 }
                 completion = self.poll_completions.recv().fuse() => {
+                    #[cfg(feature = "poll-diagnostics")]
+                    Self::log_pump_stall("select_wait_before_poll_comp", select_started, self.poll_completions.len());
                     match completion {
                         Ok(completion) => {
                             self.on_poll_completed(*completion).await;
-                            self.cooperate().await;
-                            self.process_loopback(&mut loopback_buf).await;
-                            self.apply_reconcile_ops();
+                            self.drain_poll_completions_bounded(
+                                &mut loopback_buf,
+                                Self::POLL_COMPLETION_DRAIN_BATCH - 1,
+                            )
+                            .await;
                         }
                         Err(_) => break,
                     }
@@ -543,10 +571,14 @@ where
                     self.apply_reconcile_ops();
                 }
             }
+            #[cfg(feature = "poll-diagnostics")]
+            let post_started = std::time::Instant::now();
             self.service_partition_io().await;
             // After every event, as partition I/O, so a busy inbox cannot
             // starve the serves that wait for a disk read.
             self.serve_landed_read().await;
+            #[cfg(feature = "poll-diagnostics")]
+            Self::log_pump_stall("post_select_io", post_started, self.poll_completions.len());
         }
 
         self.poll_completions.close();
@@ -682,6 +714,25 @@ where
         }
     }
 
+    #[cfg(feature = "poll-diagnostics")]
+    fn log_pump_stall(arm: &'static str, started: std::time::Instant, poll_queue_len: usize) {
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if elapsed_us >= 500 {
+            tracing::debug!(
+                target: "iggy.shard.poll_diagnostics",
+                phase = "pump_stall",
+                arm,
+                elapsed_us,
+                poll_queue_len,
+                "slow owner pump arm"
+            );
+        }
+    }
+
+    /// Maximum disk poll completions accepted per quiet-inbox pump turn before
+    /// yielding back to ordinary work, ticks, and cooperative scheduling.
+    const POLL_COMPLETION_DRAIN_BATCH: usize = 8;
+
     /// A busy ordinary lane yields one completion per frame. Keeping this
     /// service bounded lets ordinary work progress under a completion flood.
     #[allow(clippy::future_not_send)]
@@ -699,6 +750,29 @@ where
             self.process_loopback(loopback_buf).await;
             self.apply_reconcile_ops();
         }
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn drain_poll_completions_bounded(
+        &self,
+        loopback_buf: &mut LoopbackRound,
+        remaining: usize,
+    ) where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        for _ in 0..remaining {
+            let Ok(completion) = self.poll_completions.try_recv() else {
+                break;
+            };
+            self.on_poll_completed(*completion).await;
+        }
+        self.cooperate().await;
+        self.process_loopback(loopback_buf).await;
+        self.apply_reconcile_ops();
     }
 
     /// Process queued work after the select loop has stopped. Redispatch keeps
