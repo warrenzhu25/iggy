@@ -1,3 +1,5 @@
+> **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](iggy-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](iggy-study-guide-zh-CN.epub)
+
 # Apache Iggy 深度解析：原理博客 + 核心源码导读
 
 Apache Iggy 是一个用 Rust 编写的高性能持久化消息流平台（Persistent Message Streaming Platform）。与传统基于 JVM 的消息队列不同，Iggy 从零开始围绕现代 Linux 硬件特性设计：采用 Thread-per-Core（每核一线程、无共享状态）分片架构、基于 `compio` 驱动的 Linux `io_uring` 异步 I/O、4 KiB 页对齐的零拷贝缓冲区、以及面向分布式高可用的 Viewstamped Replication（VSR）共识引擎。
